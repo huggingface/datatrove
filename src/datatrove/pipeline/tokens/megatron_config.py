@@ -55,6 +55,7 @@ from typing import Any
 
 import yaml
 
+from datatrove.pipeline.base import PipelineStep
 from datatrove.pipeline.tokens.megatron_tokenizer import (
     TOKENIZER_BACKENDS,
     EmptyTextAdapter,
@@ -160,15 +161,36 @@ class RunConfig:
 
     Attributes:
         tasks: total datatrove tasks (input files are split across them); keep it fixed to resume.
-        workers: tasks run at the same time on each node (-1 = all local tasks).
+        workers: tasks run at the same time (local: per machine, -1 = all CPUs; slurm: array tasks at once, -1 = no
+            limit).
         spm_threads: sentencepiece threads per worker (-1 = sentencepiece default).
         batch_size: texts encoded per tokenizer call.
+        executor: ``local`` (this machine) or ``slurm`` (submit every stage as a Slurm job array, see ``slurm``).
     """
 
     tasks: int = 1
     workers: int = -1
     spm_threads: int = -1
     batch_size: int = 1000
+    executor: str = "local"
+
+
+@dataclass
+class VerifyConfig:
+    """Stage after tokenising: check the ``.bin/.idx`` against the parquet, the manifests and the input
+    (`MegatronOutputVerifier`, split over tasks by manifest).
+
+    Attributes:
+        enabled: run it (its results go into the final checks).
+        tasks: datatrove tasks (default: ``run.tasks``, at most 32).
+        forbid_special_tokens: fail if a tokenizer special/control id appears inside a document.
+        workers: tasks at the same time (as ``run.workers``).
+    """
+
+    enabled: bool = True
+    tasks: int | None = None
+    forbid_special_tokens: bool = True
+    workers: int = -1
 
 
 @dataclass
@@ -182,7 +204,8 @@ class CombineConfig:
         name: category name used for the generated config (default: the ``output.idxbin`` folder name).
         target_size: max ``.bin`` per merged shard (``None`` = one shard per category).
         overwrite: replace existing merged shards.
-        workers: merge tasks at the same time (-1 = all).
+        tasks: datatrove tasks; merge task ``i`` runs on task ``i % tasks`` (default 32).
+        workers: tasks at the same time (as ``run.workers``).
     """
 
     enabled: bool = False
@@ -191,6 +214,7 @@ class CombineConfig:
     name: str | None = None
     target_size: str | int | None = None
     overwrite: bool = False
+    tasks: int | None = None
     workers: int = -1
 
 
@@ -205,8 +229,8 @@ class ValidateConfig:
         num_decode_samples: random documents per task whose decoded text goes into the report.
         chunk_size: documents per chunk.
         max_docs_per_shard: only check the first N documents of each shard (smoke tests).
-        tasks: datatrove tasks (default: number of chunks, at most 64).
-        workers: tasks at the same time (-1 = all).
+        tasks: datatrove tasks; the chunks are split evenly over them (default 32).
+        workers: tasks at the same time (as ``run.workers``).
     """
 
     enabled: bool = True
@@ -220,6 +244,77 @@ class ValidateConfig:
 
 
 @dataclass
+class SlurmStageConfig:
+    """Slurm resources of one stage (``None`` = the value from the ``slurm`` section).
+
+    Attributes:
+        cpus_per_task: CPUs per array task.
+        mem_per_cpu_gb: memory per CPU.
+        time: time limit, e.g. ``"12:00:00"``.
+        partition: partition.
+        tasks_per_job: datatrove tasks run one after another by each array task (fewer, longer jobs).
+        sbatch_args: extra ``#SBATCH`` options for this stage.
+    """
+
+    cpus_per_task: int | None = None
+    mem_per_cpu_gb: float | None = None
+    time: str | None = None
+    partition: str | None = None
+    tasks_per_job: int | None = None
+    sbatch_args: dict | None = None
+
+
+@dataclass
+class SlurmConfig:
+    """Cluster settings for ``run.executor: slurm``. Every stage is one job array that starts after the previous
+    stage succeeded (``afterok``): tokenize -> verify -> combine -> validate -> checks.
+
+    Attributes:
+        partition: partition (required).
+        time: default time limit per array task.
+        cpus_per_task: default CPUs per array task.
+        mem_per_cpu_gb: default memory per CPU.
+        qos: quality of service.
+        job_name: prefix of the job names (``<job_name>_<stage>``).
+        venv_path: ``activate`` script of the Python environment with datatrove (or use ``env_command`` / ``condaenv``).
+        env_command: shell command(s) that set up the environment.
+        condaenv: conda environment name.
+        sbatch_args: extra ``#SBATCH`` options for every stage, e.g. ``{account: x, exclude: "node[1-2]"}``.
+        srun_args: extra ``srun`` options.
+        max_array_size: largest job array the cluster accepts (bigger stages are split into several arrays).
+        requeue: requeue preempted or failed array tasks.
+        mail_user: e-mail for job notifications.
+        logs_folder: raw Slurm log files (default: ``<stage logging dir>/slurm_logs``).
+        tokenize: resources of the tokenize stage.
+        verify: resources of the verify stage.
+        combine: resources of the combine stage.
+        validate: resources of the validate stage.
+        checks: resources of the final checks job.
+    """
+
+    partition: str | None = None
+    time: str = "24:00:00"
+    cpus_per_task: int = 4
+    mem_per_cpu_gb: float = 4
+    qos: str | None = None
+    job_name: str = "megatron"
+    venv_path: str | None = None
+    env_command: str | None = None
+    condaenv: str | None = None
+    sbatch_args: dict = field(default_factory=dict)
+    srun_args: dict = field(default_factory=dict)
+    max_array_size: int = 1001
+    requeue: bool = True
+    mail_user: str | None = None
+    logs_folder: str | None = None
+    tokenize: SlurmStageConfig = field(default_factory=SlurmStageConfig)
+    verify: SlurmStageConfig = field(default_factory=SlurmStageConfig)
+    combine: SlurmStageConfig = field(default_factory=SlurmStageConfig)
+    validate: SlurmStageConfig = field(default_factory=SlurmStageConfig)
+    checks: SlurmStageConfig = field(default_factory=lambda: SlurmStageConfig(cpus_per_task=1, time="02:00:00"))
+
+
+@dataclass
 class MegatronTokenizeConfig:
     """Full config for a `MegatronTokenizer` run (see the module docstring for the YAML layout)."""
 
@@ -229,8 +324,10 @@ class MegatronTokenizeConfig:
     sharding: ShardingConfig = field(default_factory=ShardingConfig)
     filter: FilterConfig = field(default_factory=FilterConfig)
     run: RunConfig = field(default_factory=RunConfig)
+    verify: VerifyConfig = field(default_factory=VerifyConfig)
     combine: CombineConfig = field(default_factory=CombineConfig)
     validate: ValidateConfig = field(default_factory=ValidateConfig)
+    slurm: SlurmConfig = field(default_factory=SlurmConfig)
 
 
 class ConfigError(ValueError):
@@ -251,6 +348,8 @@ def _type_ok(value: Any, hint: Any) -> bool:
         return isinstance(value, str)
     if hint is float:
         return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if hint is dict:
+        return isinstance(value, dict)
     return isinstance(value, hint)
 
 
@@ -338,6 +437,27 @@ def validate_config(config: MegatronTokenizeConfig, check_paths: bool = True) ->
         raise ConfigError(f"run.spm_threads must be -1 or >= 1, got {run.spm_threads}")
     if config.input.limit != -1 and config.input.limit < 1:
         raise ConfigError(f"input.limit must be -1 or >= 1, got {config.input.limit}")
+    if run.executor not in ("local", "slurm"):
+        raise ConfigError(f"run.executor must be local or slurm, got {run.executor!r}")
+    if run.executor == "slurm" and not config.slurm.partition:
+        raise ConfigError("slurm.partition is required with run.executor: slurm")
+    for key, value in (("verify.tasks", config.verify.tasks), ("combine.tasks", config.combine.tasks)):
+        if value is not None and value < 1:
+            raise ConfigError(f"{key} must be >= 1, got {value}")
+    for key, value in (("verify.workers", config.verify.workers), ("combine.workers", config.combine.workers)):
+        if value != -1 and value < 1:
+            raise ConfigError(f"{key} must be -1 or >= 1, got {value}")
+    slurm = config.slurm
+    if slurm.cpus_per_task < 1 or slurm.mem_per_cpu_gb <= 0 or slurm.max_array_size == 0 or slurm.max_array_size < -1:
+        raise ConfigError("slurm.cpus_per_task >= 1, slurm.mem_per_cpu_gb > 0 and slurm.max_array_size -1 or >= 1")
+    for stage in STAGES:
+        sc = getattr(slurm, stage)
+        if (sc.cpus_per_task is not None and sc.cpus_per_task < 1) or (
+            sc.tasks_per_job is not None and sc.tasks_per_job < 1
+        ):
+            raise ConfigError(f"slurm.{stage}: cpus_per_task and tasks_per_job must be >= 1")
+        if sc.mem_per_cpu_gb is not None and sc.mem_per_cpu_gb <= 0:
+            raise ConfigError(f"slurm.{stage}.mem_per_cpu_gb must be > 0")
     comb, val = config.combine, config.validate
     try:
         parse_size(comb.target_size)
@@ -483,143 +603,303 @@ def build_executor(config: MegatronTokenizeConfig, node_rank: int = 0, node_coun
     )
 
 
+STAGES = ("tokenize", "verify", "combine", "validate", "checks")
+
+
 def combined_root(config: MegatronTokenizeConfig) -> str:
     """Where the merged shards of this config go."""
     return config.combine.output or config.output.idxbin.rstrip("/") + "_combined"
 
 
-def run_combine(config: MegatronTokenizeConfig) -> dict:
-    """Merge the tokenised shards (combine section); returns the combine result totals.
-
-    Raises:
-        RuntimeError: if a merge task failed.
-    """
-    from datatrove.pipeline.tokens.megatron_combine import (
-        MegatronShardMerger,
-        combine_results,
-        config_from_idxbin,
-        run_step_on_node,
-    )
-
-    comb = config.combine
-    root = combined_root(config)
-    data_config = comb.data_config or config_from_idxbin(config.output.idxbin, comb.name)
-    step = MegatronShardMerger(data_config, root, comb.target_size, overwrite=comb.overwrite)
-    if step.tasks and run_step_on_node(
-        step, len(step.tasks), comb.workers, None, root, 0, 1, "combine", comb.overwrite
-    ):
-        raise RuntimeError(f"combine failed, see {root}/_datatrove_logs_combine")
-    return combine_results(root)
+def validated_root(config: MegatronTokenizeConfig) -> str:
+    """The shards the validate stage checks: the merged ones if combining, else the tokenizer output."""
+    return combined_root(config) if config.combine.enabled else config.output.idxbin
 
 
-def run_validate(config: MegatronTokenizeConfig, data_root: str) -> dict:
-    """Validate every document under ``data_root`` (validate section); returns the merged report."""
-    import glob
-
-    from datatrove.pipeline.tokens.megatron_combine import run_step_on_node
-    from datatrove.pipeline.tokens.megatron_validate import MegatronShardValidator, merge_validation_reports
-
-    val, tok = config.validate, config.tokenizer
-    output = val.output or os.path.join(data_root, "_validation")
-    step = MegatronShardValidator(
-        data_root,
-        output,
-        tok.vocab_size or 1 << 31,
-        tok.bos_id,
-        tok.eos_id,
-        tok.path if (val.decode_rate > 0 or val.num_decode_samples) else None,
-        val.decode_rate,
-        val.num_decode_samples,
-        chunk_size=val.chunk_size,
-        max_docs_per_shard=val.max_docs_per_shard,
-    )
-    tasks = val.tasks or max(1, min(len(step.chunks), 64))
-    run_step_on_node(step, tasks, val.workers, os.path.join(output, "_datatrove_logs"), output, 0, 1, "validate", True)
-    reports = sorted(glob.glob(os.path.join(output, "reports", "*.json")))
-    return merge_validation_reports(reports, os.path.join(output, "validation_failures.json"))
+def validation_output(config: MegatronTokenizeConfig) -> str:
+    """Report folder of the validate stage."""
+    return config.validate.output or os.path.join(validated_root(config), "_validation")
 
 
-def pipeline_checks(config: MegatronTokenizeConfig, verify: dict, combined: dict | None, validation: dict) -> dict:
-    """Final checks of a run (as ``run_idxbin_pipeline.slurm``): the tokenised output verifies, the validated shards
-    hold exactly the tokenised documents and tokens (and the merged ``.bin`` bytes equal the tokenised ones), and no
-    document failed or misses BOS/EOS."""
-    totals = verify["totals"]
-    bin_bytes = sum(
-        os.path.getsize(os.path.join(config.output.idxbin, prefix + ".bin"))
-        for prefix in _manifest_shards(config.output.idxbin)
-    )
-    checks: dict[str, dict] = {"tokenised_output_verifies": {"ok": verify["passed"]}}
-    if combined is not None:
-        checks["bin_bytes"] = {"tokenised": bin_bytes, "combined": combined["bin_bytes"]}
-        checks["combine_errors"] = {"errors": len(combined["errors"])}
-    checks["documents"] = {"tokenised": totals["documents_written"], "validated": validation["total_checked"]}
-    checks["tokens"] = {"tokenised": totals["tokens_written"], "validated": validation["total_tokens_checked"]}
-    for name, c in checks.items():
-        if "ok" not in c:
-            values = list(c.values())
-            c["ok"] = values[0] == 0 if name == "combine_errors" else values[0] == values[1]
-    for key in ("total_failed", "total_missing_bos_at_start", "total_missing_eos_at_end"):
-        checks[key] = {"validated": validation.get(key), "ok": validation.get(key) == 0}
-    checks["validation_complete"] = {"ok": bool(validation.get("complete"))}
-    return {"checks": checks, "passed": all(c["ok"] for c in checks.values())}
+def verify_output(config: MegatronTokenizeConfig) -> str:
+    """Report folder of the verify stage."""
+    return os.path.join(config.output.idxbin, "_verify")
 
 
-def _manifest_shards(idxbin: str) -> list[str]:
+def stage_logging_dir(config: MegatronTokenizeConfig, stage: str) -> str:
+    """datatrove logs, stats and completion markers of a stage (``<idxbin>/_datatrove_logs[_<stage>]``)."""
+    base = config.output.logging_dir or f"{config.output.idxbin}/_datatrove_logs"
+    return base if stage == "tokenize" else f"{base}_{stage}"
+
+
+def _manifest_shards(idxbin: str) -> tuple[list[str], dict]:
     import glob
     import json
 
-    shards = []
+    shards: list[str] = []
+    totals = {"documents_written": 0, "documents_skipped": 0, "tokens_written": 0, "manifests": 0}
     for path in sorted(glob.glob(os.path.join(idxbin, "manifests", "*.json"))):
         with open(path) as f:
-            for entry in json.load(f)["buckets"].values():
-                shards += entry["shards"]
-    return shards
+            manifest = json.load(f)
+        totals["manifests"] += 1
+        for entry in manifest["buckets"].values():
+            shards += entry["shards"]
+            for key in ("documents_written", "documents_skipped", "tokens_written"):
+                totals[key] += entry[key]
+    return shards, totals
 
 
-def run_finish(config: MegatronTokenizeConfig) -> int:
-    """After tokenising (all nodes done): verify, combine (if enabled), validate (if enabled) and write
-    ``<idxbin>/pipeline_summary.json``; returns 0 when every check passed."""
-    import json
+def pipeline_checks(config: MegatronTokenizeConfig) -> dict:
+    """Final checks of a run (as ``run_idxbin_pipeline.slurm``), from the reports the stages wrote.
 
-    from datatrove.pipeline.tokens.megatron_verify import verify_megatron_output
+    The tokenised output verifies (if ``verify.enabled``); input rows == documents written + skipped; every
+    planned merge ran without error and the merged ``.bin`` bytes equal the tokenised ones (if combining); the
+    validated shards hold exactly the tokenised documents and tokens, and no document failed or misses BOS/EOS
+    (if ``validate.enabled``).
 
-    verify = verify_megatron_output(config.output.idxbin, config.output.parquet, config.input.path, config.input.glob)
-    summary: dict[str, Any] = {"verify": {k: verify[k] for k in ("passed", "totals", "buckets")}, "combine": None}
-    combined = run_combine(config) if config.combine.enabled else None
-    summary["combine"] = combined
+    Returns:
+        ``checks`` (each with ``ok``), ``passed`` and the stage results.
+    """
+    import glob
+
+    from datatrove.pipeline.tokens.megatron_combine import combine_results
+    from datatrove.pipeline.tokens.megatron_validate import merge_validation_reports
+    from datatrove.pipeline.tokens.megatron_verify import count_input_rows, merge_verify_reports
+
+    idxbin = config.output.idxbin
+    shards, totals = _manifest_shards(idxbin)
+    bin_bytes = sum(os.path.getsize(os.path.join(idxbin, prefix + ".bin")) for prefix in shards)
+    checks: dict[str, dict] = {}
+    summary: dict[str, Any] = {"tokenised": totals | {"shards": len(shards), "bin_bytes": bin_bytes}}
+    checks["tokenised_manifests"] = {"manifests": totals["manifests"], "ok": totals["manifests"] > 0}
+    input_rows = count_input_rows(config.input.path, config.input.glob)
+    written_plus_skipped = totals["documents_written"] + totals["documents_skipped"]
+    checks["input_rows"] = {"input": input_rows, "written_plus_skipped": written_plus_skipped}
+    checks["input_rows"]["ok"] = input_rows == written_plus_skipped
+    if config.verify.enabled:
+        verify = merge_verify_reports(
+            glob.glob(os.path.join(verify_output(config), "*.json")), expected_manifests=totals["manifests"]
+        )
+        summary["verify"] = verify
+        failed = {name: c["failures"] for name, c in verify["checks"].items() if not c["ok"]}
+        checks["tokenised_output_verifies"] = {"failed_checks": failed, "complete": verify["complete"]}
+        checks["tokenised_output_verifies"]["ok"] = verify["passed"]
+    final, final_docs, final_tokens = "tokenised", totals["documents_written"], totals["tokens_written"]
+    if config.combine.enabled:
+        combined = combine_results(combined_root(config))
+        summary["combine"] = combined
+        checks["combine_complete"] = {
+            "errors": len(combined["errors"]),
+            "ok": combined["complete"] and not combined["errors"],
+        }
+        checks["bin_bytes"] = {"tokenised": bin_bytes, "combined": combined["bin_bytes"]}
+        checks["bin_bytes"]["ok"] = bin_bytes == combined["bin_bytes"]
+        final = "combined"
     if config.validate.enabled:
-        data_root = combined_root(config) if combined is not None else config.output.idxbin
-        validation = run_validate(config, data_root)
+        output = validation_output(config)
+        validation = merge_validation_reports(
+            sorted(glob.glob(os.path.join(output, "reports", "*.json"))),
+            os.path.join(output, "validation_failures.json"),
+        )
         summary["validation"] = {k: v for k, v in validation.items() if k not in ("failures", "decode_samples")}
-        summary |= pipeline_checks(config, verify, combined, validation)
-    else:
-        summary["passed"] = verify["passed"] and not (combined and combined["errors"])
-    path = os.path.join(config.output.idxbin, "pipeline_summary.json")
-    with open(path, "w") as f:
-        json.dump(summary, f, indent=2, default=str)
-    for name, check in summary.get("checks", {}).items():
-        values = {k: v for k, v in check.items() if k != "ok"}
-        sys.stdout.write(f"  {name:28s} {'OK' if check['ok'] else 'FAIL'}  {json.dumps(values)}\n")
-    sys.stdout.write(f"summary: {path}\nRESULT: {'PASS' if summary['passed'] else 'FAIL'}\n")
-    return 0 if summary["passed"] else 1
+        checks["validation_complete"] = {"ok": bool(validation.get("complete"))}
+        checks["documents"] = {"tokenised": final_docs, final: validation["total_checked"]}
+        checks["documents"]["ok"] = final_docs == validation["total_checked"]
+        checks["tokens"] = {"tokenised": final_tokens, final: validation["total_tokens_checked"]}
+        checks["tokens"]["ok"] = final_tokens == validation["total_tokens_checked"]
+        for key in ("total_failed", "total_missing_bos_at_start", "total_missing_eos_at_end"):
+            checks[key] = {"validated": validation.get(key), "ok": validation.get(key) == 0}
+    summary["checks"] = checks
+    summary["passed"] = all(c["ok"] for c in checks.values())
+    return summary
+
+
+class MegatronPipelineChecks(PipelineStep):
+    """Last stage of the pipeline: run `pipeline_checks`, write ``<idxbin>/pipeline_summary.json`` and fail (raise)
+    if a check failed, so the job / run is marked failed.
+
+    Args:
+        config: the run's config.
+    """
+
+    name = "🏁 Megatron pipeline checks"
+    type = "🔢 - TOKENIZER"
+
+    def __init__(self, config: MegatronTokenizeConfig):
+        super().__init__()
+        self.config = config
+
+    def run(self, data: Any = None, rank: int = 0, world_size: int = 1) -> None:
+        """Write the summary and log every check.
+
+        Raises:
+            RuntimeError: if any check failed.
+        """
+        import json
+
+        from datatrove.utils.logging import logger
+
+        summary = pipeline_checks(self.config)
+        path = os.path.join(self.config.output.idxbin, "pipeline_summary.json")
+        with open(path, "w") as f:
+            json.dump(summary, f, indent=2, default=str)
+        for name, check in summary["checks"].items():
+            values = {k: v for k, v in check.items() if k != "ok"}
+            logger.info(f"  {name:28s} {'OK' if check['ok'] else 'FAIL'}  {json.dumps(values, default=str)}")
+        logger.info(f"summary: {path} | RESULT: {'PASS' if summary['passed'] else 'FAIL'}")
+        if not summary["passed"]:
+            failed = [name for name, check in summary["checks"].items() if not check["ok"]]
+            raise RuntimeError(f"pipeline checks failed: {failed} (see {path})")
+
+
+def stage_pipelines(config: MegatronTokenizeConfig, stages: tuple[str, ...] = STAGES) -> list[tuple[str, list, int]]:
+    """``(stage, pipeline steps, tasks)`` of every enabled stage, in order. Combine and validate plan when they run
+    (``lazy``), so they can be submitted before the shards exist.
+
+    Args:
+        config: a validated config.
+        stages: stages to include (disabled stages are left out).
+    """
+    from datatrove.pipeline.tokens.megatron_combine import MegatronShardMerger
+    from datatrove.pipeline.tokens.megatron_validate import MegatronShardValidator
+    from datatrove.pipeline.tokens.megatron_verify import MegatronOutputVerifier
+
+    tok, val, comb = config.tokenizer, config.validate, config.combine
+    out = []
+    if "tokenize" in stages:
+        out.append(("tokenize", build_pipeline(config), config.run.tasks))
+    if "verify" in stages and config.verify.enabled:
+        verifier = MegatronOutputVerifier(
+            config.output.idxbin,
+            verify_output(config),
+            config.output.parquet,
+            tok.path if config.verify.forbid_special_tokens else None,
+        )
+        out.append(("verify", [verifier], config.verify.tasks or max(1, min(config.run.tasks, 32))))
+    if "combine" in stages and comb.enabled:
+        merger = MegatronShardMerger(
+            comb.data_config,
+            combined_root(config),
+            comb.target_size,
+            overwrite=comb.overwrite,
+            lazy=True,
+            idxbin_root=config.output.idxbin,
+            name=comb.name,
+        )
+        out.append(("combine", [merger], comb.tasks or 32))
+    if "validate" in stages and val.enabled:
+        validator = MegatronShardValidator(
+            validated_root(config),
+            validation_output(config),
+            tok.vocab_size or 1 << 31,
+            tok.bos_id,
+            tok.eos_id,
+            tok.path if (val.decode_rate > 0 or val.num_decode_samples) else None,
+            val.decode_rate,
+            val.num_decode_samples,
+            chunk_size=val.chunk_size,
+            max_docs_per_shard=val.max_docs_per_shard,
+            lazy=True,
+        )
+        out.append(("validate", [validator], val.tasks or 32))
+    if "checks" in stages:
+        out.append(("checks", [MegatronPipelineChecks(config)], 1))
+    return out
+
+
+def _stage_workers(config: MegatronTokenizeConfig, stage: str) -> int:
+    return {
+        "tokenize": config.run.workers,
+        "verify": config.verify.workers,
+        "combine": config.combine.workers,
+        "validate": config.validate.workers,
+        "checks": 1,
+    }[stage]
+
+
+def build_stage_executors(
+    config: MegatronTokenizeConfig, executor: str | None = None, stages: tuple[str, ...] = STAGES
+) -> list:
+    """One executor per enabled stage, each depending on the one before (run the last one to run them all).
+
+    Args:
+        config: a validated config.
+        executor: ``local`` or ``slurm`` (default: ``run.executor``).
+        stages: stages to include.
+
+    Returns:
+        The executors, in order.
+    """
+    executor = executor or config.run.executor
+    executors: list = []
+    for stage, pipeline, tasks in stage_pipelines(config, stages):
+        workers = _stage_workers(config, stage)
+        logging_dir = stage_logging_dir(config, stage)
+        depends = executors[-1] if executors else None
+        if executor == "local":
+            from datatrove.executor import LocalPipelineExecutor
+
+            local_workers = min(tasks, os.cpu_count() or 1) if workers == -1 else min(workers, tasks)
+            executors.append(
+                LocalPipelineExecutor(
+                    pipeline, tasks=tasks, workers=local_workers, logging_dir=logging_dir, depends=depends
+                )
+            )
+        elif executor == "slurm":
+            from datatrove.executor import SlurmPipelineExecutor
+
+            sl, st = config.slurm, getattr(config.slurm, stage)
+            executors.append(
+                SlurmPipelineExecutor(
+                    pipeline,
+                    tasks=tasks,
+                    time=st.time or sl.time,
+                    partition=st.partition or sl.partition,
+                    cpus_per_task=st.cpus_per_task or sl.cpus_per_task,
+                    mem_per_cpu_gb=st.mem_per_cpu_gb or sl.mem_per_cpu_gb,
+                    workers=workers,
+                    job_name=f"{sl.job_name}_{stage}",
+                    qos=sl.qos,
+                    env_command=sl.env_command,
+                    condaenv=sl.condaenv,
+                    venv_path=sl.venv_path,
+                    sbatch_args={**sl.sbatch_args, **(st.sbatch_args or {})},
+                    srun_args=sl.srun_args or None,
+                    max_array_size=sl.max_array_size,
+                    depends=depends,
+                    logging_dir=logging_dir,
+                    slurm_logs_folder=os.path.join(sl.logs_folder, stage) if sl.logs_folder else None,
+                    tasks_per_job=st.tasks_per_job or 1,
+                    mail_user=sl.mail_user,
+                    requeue=sl.requeue,
+                )
+            )
+        else:
+            raise ConfigError(f"unknown executor {executor!r}")
+    return executors
 
 
 def main(argv: list[str] | None = None) -> int:
     """Command line entry point.
 
-    Stages: ``tokenize`` (this node's tasks), ``finish`` (verify + combine + validate + checks, once, after every
-    node finished tokenising) and ``all`` (both; single node). Exit code 0 = OK, 1 = a check failed, 2 = bad config.
+    ``--stage all`` (default) runs tokenize -> verify -> combine -> validate -> checks; with
+    ``run.executor: slurm`` (or ``--executor slurm``) every stage is submitted as a Slurm job array that waits for
+    the previous one, and the command returns once they are submitted. ``--stage tokenize`` runs only this node's
+    tokenize tasks (one copy per node under ``srun``); ``--stage finish`` runs the other stages here.
+    Exit code 0 = OK (or submitted), 1 = a check failed, 2 = bad config.
     """
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", required=True, help="YAML config")
     parser.add_argument("--set", dest="overrides", action="append", default=[], help="override, e.g. run.tasks=64")
     parser.add_argument("--stage", choices=("all", "tokenize", "finish"), default="all")
+    parser.add_argument("--executor", choices=("local", "slurm"), default=None, help="default: run.executor")
     parser.add_argument("--node-rank", type=int, default=int(os.environ.get("SLURM_PROCID", 0)))
     parser.add_argument("--node-count", type=int, default=int(os.environ.get("SLURM_NTASKS", 1)))
     parser.add_argument("--check", action="store_true", help="only validate the config and load the tokenizer")
     args = parser.parse_args(argv)
+    overrides = args.overrides + ([f"run.executor={args.executor}"] if args.executor else [])
     try:
-        config = load_config(args.config, args.overrides)
+        config = load_config(args.config, overrides)
         build_pipeline(config)[1].load_tokenizer()
     except (ConfigError, ValueError, OSError) as e:
         sys.stderr.write(f"config error: {e}\n")
@@ -627,19 +907,34 @@ def main(argv: list[str] | None = None) -> int:
     if args.check:
         sys.stdout.write("config OK\n")
         return 0
-    if args.stage == "all" and args.node_count > 1:
-        sys.stderr.write(
-            "--stage all runs on one node; use --stage tokenize on every node, then --stage finish once\n"
-        )
-        return 2
-    if args.stage in ("all", "tokenize"):
+    if args.stage == "tokenize":
         executor = build_executor(config, args.node_rank, args.node_count)
         if executor is None:
             sys.stdout.write(f"node {args.node_rank}: no tasks to run\n")
         else:
             executor.run()
-    if args.stage in ("all", "finish"):
-        return run_finish(config)
+        return 0
+    if args.stage == "all" and args.node_count > 1 and config.run.executor == "local":
+        sys.stderr.write(
+            "--stage all runs on one node; use --stage tokenize on every node, then --stage finish once\n"
+        )
+        return 2
+    stages = STAGES if args.stage == "all" else STAGES[1:]
+    if args.stage == "finish" and config.run.executor == "slurm":
+        sys.stderr.write("--stage finish runs here; use --executor local with it\n")
+        return 2
+    executors = build_stage_executors(config, stages=stages)
+    try:
+        executors[-1].run()
+    except Exception as e:  # a stage failed (the checks stage raises when a check fails)
+        sys.stderr.write(f"{type(e).__name__}: {e}\nRESULT: FAIL\n")
+        return 1
+    if config.run.executor == "slurm":
+        for ex in executors:
+            sys.stdout.write(f"  {ex.job_name}: job {ex.job_id} ({ex.tasks} tasks) logs {ex.logging_dir.path}\n")
+        sys.stdout.write(f"submitted; result: {config.output.idxbin}/pipeline_summary.json after the checks job\n")
+        return 0
+    sys.stdout.write(f"summary: {config.output.idxbin}/pipeline_summary.json\nRESULT: PASS\n")
     return 0
 
 

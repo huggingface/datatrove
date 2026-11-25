@@ -480,7 +480,7 @@ class TestValidator(_Tmp):
 @require_sentencepiece
 @require_pyarrow
 @require_yaml
-class TestPipeline(_Tmp):
+class _PipelineBase(_Tmp):
     def setUp(self):
         super().setUp()
         import io
@@ -542,13 +542,20 @@ class TestPipeline(_Tmp):
         with open(self.p("idx", "topic", "pipeline_summary.json")) as f:
             return json.load(f)
 
+
+@require_sentencepiece
+@require_pyarrow
+@require_yaml
+class TestPipeline(_PipelineBase):
     def test_tokenize_combine_validate(self):
         from datatrove.pipeline.tokens.megatron_config import main
 
         self.assertEqual(main(["--config", self.config()]), 0)
         summary = self.summary()
         self.assertTrue(summary["passed"], summary["checks"])
-        self.assertEqual(summary["checks"]["documents"]["validated"], 57)  # 60 rows - 3 empty
+        self.assertEqual(summary["checks"]["documents"]["combined"], 57)  # 60 rows - 3 empty
+        self.assertTrue(summary["checks"]["input_rows"]["ok"])
+        self.assertEqual(summary["checks"]["input_rows"]["input"], 60)
         self.assertGreater(summary["combine"]["merged_shards"], 1)
         self.assertTrue(os.path.isdir(self.p("idx", "topic_combined", "topic", "high")))
 
@@ -558,8 +565,9 @@ class TestPipeline(_Tmp):
         self.assertEqual(main(["--config", self.config(combine={"enabled": False})]), 0)
         summary = self.summary()
         self.assertTrue(summary["passed"])
-        self.assertIsNone(summary["combine"])
+        self.assertNotIn("combine", summary)
         self.assertNotIn("bin_bytes", summary["checks"])
+        self.assertEqual(summary["checks"]["documents"]["tokenised"], 57)
 
     def test_stages_and_failure(self):
         from datatrove.pipeline.tokens.megatron_config import main
@@ -594,3 +602,212 @@ class TestPipeline(_Tmp):
             with self.subTest(sections=sections), self.assertRaises(ConfigError):
                 load_config(self.config(**sections))
         self.assertEqual(load_config(self.config(validate={"decode_rate": 1})).validate.decode_rate, 1)
+
+
+class FakeSlurm:
+    """A stand-in for Slurm on one machine: fake ``sbatch`` (records each job script and its dependency), ``srun``
+    and ``scontrol`` on ``PATH``; `run_jobs` then runs every array task of every job in submission order, with the
+    environment Slurm sets, skipping jobs whose ``afterok`` dependency failed."""
+
+    def __init__(self, root: str):
+        import stat
+        import sys
+
+        self.root = root
+        self.bin = os.path.join(root, "bin")
+        self.jobs_dir = os.path.join(root, "jobs")
+        os.makedirs(self.bin)
+        os.makedirs(self.jobs_dir)
+        scripts = {
+            "sbatch": f"""#!{sys.executable}
+import json, os, sys
+jobs = {self.jobs_dir!r}
+n = len([f for f in os.listdir(jobs) if f.endswith(".json")]) + 1
+args = sys.argv[1:]
+meta = {{"id": str(1000 + n), "args": args[:-1], "script": open(args[-1]).read()}}
+json.dump(meta, open(os.path.join(jobs, f"{{n:04d}}.json"), "w"))
+print(f"Submitted batch job {{meta['id']}}")
+""",
+            "scontrol": '#!/bin/bash\nif [ "$1" = show ]; then echo localhost; fi\n',
+            "srun": '#!/bin/bash\nargs=()\nfor a in "$@"; do case "$a" in -l|-n|--*=*) ;; [0-9]*) [ ${#args[@]} -eq 0 ] && continue; args+=("$a");; *) args+=("$a");; esac; done\nexec "${args[@]}"\n',
+        }
+        for name, body in scripts.items():
+            path = os.path.join(self.bin, name)
+            with open(path, "w") as f:
+                f.write(body)
+            os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
+        self.path = os.pathsep.join([self.bin, os.path.dirname(sys.executable), os.environ.get("PATH", "")])
+
+    def jobs(self) -> list[dict]:
+        out = []
+        for name in sorted(f for f in os.listdir(self.jobs_dir) if f.endswith(".json")):
+            with open(os.path.join(self.jobs_dir, name)) as f:
+                job = json.load(f)
+            job["sbatch"] = {
+                line.split("=", 1)[0][len("#SBATCH --") :]: (line.split("=", 1)[1] if "=" in line else "")
+                for line in job["script"].splitlines()
+                if line.startswith("#SBATCH --")
+            }
+            job["dependency"] = next((a.split("=", 1)[1] for a in job["args"] if a.startswith("--dependency=")), "")
+            out.append(job)
+        return out
+
+    def run_jobs(self, before_job=None, parallel: int = 1, log_dir: str | None = None) -> dict[str, int]:
+        """Run every recorded job (all array indices, up to ``parallel`` at once, as Slurm would); returns job id ->
+        exit code (``-1`` = not run because an ``afterok`` dependency failed)."""
+        import subprocess
+        from concurrent.futures import ThreadPoolExecutor
+
+        status: dict[str, int] = {}
+        for job in self.jobs():
+            if before_job:
+                before_job(job)
+            deps = [d.split(":", 1)[1] for d in job["dependency"].split(",") if d.startswith("afterok:")]
+            if any(status.get(d, 0) != 0 for d in deps):
+                status[job["id"]] = -1
+                continue
+            first, last = job["sbatch"]["array"].split("%")[0].split("-")
+            offset = next((a.split("RUN_OFFSET=")[1] for a in job["args"] if "RUN_OFFSET=" in a), "0")
+
+            def run_index(index: int, job: dict = job, offset: str = offset) -> int:
+                env = dict(os.environ, PATH=self.path, SLURM_ARRAY_TASK_ID=str(index), RUN_OFFSET=offset)
+                env |= {"SLURM_JOB_ID": job["id"], "SLURM_NODELIST": "localhost", "SLURM_NODEID": "0"}
+                env.pop("SLURM_PROCID", None)
+                env.pop("SLURM_NTASKS", None)
+                result = subprocess.run(["bash", "-c", job["script"]], env=env, capture_output=True, text=True)
+                if log_dir:
+                    os.makedirs(log_dir, exist_ok=True)
+                    with open(os.path.join(log_dir, f"{job['id']}_{index}.log"), "w") as f:
+                        f.write(result.stdout + result.stderr)
+                return result.returncode
+
+            with ThreadPoolExecutor(max(1, parallel)) as pool:
+                codes = list(pool.map(run_index, range(int(first), int(last) + 1)))
+            status[job["id"]] = next((c for c in codes if c), 0)
+        return status
+
+
+@require_sentencepiece
+@require_pyarrow
+@require_yaml
+class TestSlurmPipeline(_PipelineBase):
+    """The pipeline with run.executor: slurm, submitted to `FakeSlurm` and run job by job."""
+
+    def setUp(self):
+        super().setUp()
+        self.slurm = FakeSlurm(self.p("fake_slurm"))
+        self._path = os.environ.get("PATH", "")
+        os.environ["PATH"] = self.slurm.path  # main() calls sbatch from here
+        self.addCleanup(os.environ.__setitem__, "PATH", self._path)
+
+    def slurm_config(self, **sections) -> str:
+        sections.setdefault("slurm", {})
+        sections["slurm"] = {
+            "partition": "defq",
+            "time": "01:00:00",
+            "sbatch_args": {"exclude": "badnode"},
+            "tokenize": {"cpus_per_task": 8},
+            "validate": {"time": "00:30:00"},
+        } | sections["slurm"]
+        sections["run"] = {"executor": "slurm", "tasks": 3, "workers": 2} | sections.get("run", {})
+        return self.config(**sections)
+
+    def test_submit_and_run_matches_local(self):
+        from datatrove.pipeline.tokens.megatron_config import main
+
+        self.assertEqual(main(["--config", self.slurm_config()]), 0)
+        jobs = self.slurm.jobs()
+        stage_jobs = [j for j in jobs if "merge_stats" not in j["script"]]
+        names = [j["sbatch"]["job-name"] for j in stage_jobs]
+        self.assertEqual(names, [f"megatron_{s}" for s in ("tokenize", "verify", "combine", "validate", "checks")])
+        self.assertEqual(len(jobs), 10)  # + one merge_stats job per stage
+        for previous, job in zip(stage_jobs, stage_jobs[1:]):
+            self.assertEqual(job["dependency"], f"afterok:{previous['id']}")
+        tokenize = stage_jobs[0]["sbatch"]
+        self.assertEqual(
+            (tokenize["partition"], tokenize["cpus-per-task"], tokenize["time"]), ("defq", "8", "01:00:00")
+        )
+        self.assertEqual((tokenize["array"], tokenize["exclude"]), ("0-2%2", "badnode"))
+        self.assertEqual(stage_jobs[3]["sbatch"]["time"], "00:30:00")
+        self.assertEqual(stage_jobs[4]["sbatch"]["array"], "0-0%1")  # the checks job: one task
+        self.assertFalse(os.path.exists(self.p("idx", "topic", "pipeline_summary.json")))  # nothing ran yet
+
+        status = self.slurm.run_jobs()
+        self.assertEqual(set(status.values()), {0}, status)
+        summary = self.summary()
+        self.assertTrue(summary["passed"], summary["checks"])
+        self.assertEqual(summary["checks"]["documents"]["combined"], 57)
+
+        # the same config run locally gives the same bytes
+        slurm_files = {
+            os.path.relpath(os.path.join(d, f), self.p("idx")): open(os.path.join(d, f), "rb").read()
+            for d, _, files in os.walk(self.p("idx"))
+            for f in files
+            if f.endswith((".bin", ".idx"))
+        }
+        shutil.move(self.p("idx"), self.p("idx_slurm"))
+        shutil.rmtree(self.p("pq"))
+        self.assertEqual(main(["--config", self.config()]), 0)
+        local_files = {
+            os.path.relpath(os.path.join(d, f), self.p("idx")): open(os.path.join(d, f), "rb").read()
+            for d, _, files in os.walk(self.p("idx"))
+            for f in files
+            if f.endswith((".bin", ".idx"))
+        }
+        self.assertEqual(sorted(slurm_files), sorted(local_files))
+        self.assertEqual(slurm_files, local_files)
+
+        # resubmitting a finished run submits nothing
+        shutil.rmtree(self.p("idx"))
+        shutil.move(self.p("idx_slurm"), self.p("idx"))
+        before = len(self.slurm.jobs())
+        self.assertEqual(main(["--config", self.slurm_config()]), 0)
+        self.assertEqual(len(self.slurm.jobs()), before)
+
+    def test_failed_check_fails_the_last_job(self):
+        from datatrove.pipeline.tokens.megatron_config import main
+
+        self.assertEqual(main(["--config", self.slurm_config(combine={"enabled": False})]), 0)
+
+        def corrupt_after_tokenize(job):
+            if job["sbatch"]["job-name"] == "megatron_verify":
+                shard = self.p("idx", "topic", "high", "00000_0000.bin")
+                tokens = np.fromfile(shard, np.uint16)
+                tokens[0] = 9  # break the first BOS
+                tokens.tofile(shard)
+
+        status = self.slurm.run_jobs(before_job=corrupt_after_tokenize)
+        by_name = {
+            j["sbatch"]["job-name"]: status[j["id"]] for j in self.slurm.jobs() if "merge_stats" not in j["script"]
+        }
+        self.assertEqual(
+            (by_name["megatron_tokenize"], by_name["megatron_verify"], by_name["megatron_validate"]), (0, 0, 0)
+        )
+        self.assertNotEqual(by_name["megatron_checks"], 0)
+        checks = self.summary()["checks"]
+        self.assertFalse(checks["tokenised_output_verifies"]["ok"])
+        self.assertFalse(checks["total_missing_bos_at_start"]["ok"])
+
+    def test_failed_stage_blocks_the_next(self):
+        from datatrove.pipeline.tokens.megatron_config import main
+
+        self.assertEqual(main(["--config", self.slurm_config()]), 0)
+        os.remove(self.model)  # the tokenize jobs cannot load the tokenizer
+        status = self.slurm.run_jobs()
+        stage_status = [status[j["id"]] for j in self.slurm.jobs() if "merge_stats" not in j["script"]]
+        self.assertNotEqual(stage_status[0], 0)
+        self.assertEqual(stage_status[1:], [-1, -1, -1, -1])  # afterok: never started
+
+    def test_slurm_config_errors(self):
+        from datatrove.pipeline.tokens.megatron_config import ConfigError, load_config
+
+        for sections in (
+            {"slurm": {"partition": None}},
+            {"slurm": {"cpus_per_task": 0}},
+            {"slurm": {"tokenize": {"cpus_per_task": 0}}},
+            {"slurm": {"validate": {"mem_per_cpu_gb": -1}}},
+            {"slurm": {"sbatch_args": "exclude=x"}},
+            {"run": {"executor": "kubernetes"}},
+        ):
+            with self.subTest(sections=sections), self.assertRaises(ConfigError):
+                load_config(self.slurm_config(**sections))

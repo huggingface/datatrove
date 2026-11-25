@@ -555,12 +555,14 @@ LocalPipelineExecutor(
 ).run()
 ```
 
-The same run from a YAML config ([example](examples/megatron_tokenize/config.yaml)). With its `combine` and
-`validate` sections, one command tokenizes, merges the shards (optional), checks every document and compares the
-totals, ending with `RESULT: PASS` or `FAIL` (`<idxbin>/pipeline_summary.json`):
+The same run from a YAML config ([example](examples/megatron_tokenize/config.yaml)): one command runs
+tokenize → verify → combine (optional) → validate → checks and ends with `RESULT: PASS` or `FAIL`
+(`<idxbin>/pipeline_summary.json`). With `run.executor: slurm` every stage is submitted as a Slurm job array
+(`SlurmPipelineExecutor`) that starts after the previous one succeeded, with per-stage resources from the `slurm`
+section; combine and validate plan their work when they start, so the whole chain is submitted at once:
 ```bash
-python -m datatrove.pipeline.tokens.megatron_config --config config.yaml --set run.tasks=64
-# multi-node: --stage tokenize on every node, then --stage finish once (examples/megatron_tokenize/run.slurm)
+python -m datatrove.pipeline.tokens.megatron_config --config config.yaml --set run.tasks=64                 # here
+python -m datatrove.pipeline.tokens.megatron_config --config config.yaml --executor slurm --set run.tasks=512  # cluster
 ```
 
 The steps can also be run on their own:

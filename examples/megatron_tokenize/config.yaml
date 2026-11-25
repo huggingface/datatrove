@@ -1,7 +1,9 @@
-# MegatronTokenizer: text parquet (uuid, text, quality_label) -> Megatron .bin/.idx + tokenized parquet,
-# then (optional) merge the shards and validate every document.
+# MegatronTokenizer pipeline: text parquet (uuid, text, quality_label) -> tokenize -> verify -> combine (optional)
+# -> validate -> checks. Result: <output.idxbin>/pipeline_summary.json (RESULT: PASS / FAIL).
 #   python -m datatrove.pipeline.tokens.megatron_config --config config.yaml [--set run.tasks=64 ...]
-# Multi-node: --stage tokenize on every node, then --stage finish once (see run.slurm).
+# run.executor: local  = every stage on this machine (run.workers processes at once)
+# run.executor: slurm  = every stage is a Slurm job array that starts after the previous one succeeded; run the
+#                        command on a login node, it returns once the jobs are submitted (see the slurm section).
 # Only input.path, output.idxbin and tokenizer.path are required; everything else shows its default.
 input:
   path: /data/text/my_topic            # folder with the text parquet files
@@ -36,6 +38,12 @@ run:
   workers: -1                          # tasks at the same time per node (-1 = all)
   spm_threads: -1                      # sentencepiece threads per worker
   batch_size: 1000
+  executor: local                      # local | slurm
+verify:                                # check .bin/.idx vs parquet, manifests and special ids (split by manifest)
+  enabled: true
+  tasks: null                          # default: run.tasks, at most 32
+  forbid_special_tokens: true          # fail if a special/control id appears inside a document
+  workers: -1
 combine:                               # optional: merge the shards (same result as final/combiner)
   enabled: false
   output: null                         # default: <output.idxbin>_combined
@@ -43,6 +51,7 @@ combine:                               # optional: merge the shards (same result
   name: null                           # category name of the generated config (default: idxbin folder name)
   target_size: null                    # max .bin per merged shard, e.g. 16GB; null = one shard per category
   overwrite: false
+  tasks: null                          # default 32; merge task i runs on task i % tasks
   workers: -1
 validate:                              # check every document of the final shards, then the totals
   enabled: true
@@ -51,5 +60,26 @@ validate:                              # check every document of the final shard
   num_decode_samples: 0                # decoded documents per task written into the report
   chunk_size: 500000
   max_docs_per_shard: null             # smoke tests: only the first N documents per shard
-  tasks: null                          # default: number of chunks, at most 64
+  tasks: null                          # default 32; the chunks are split evenly over the tasks
   workers: -1
+slurm:                                 # used with run.executor: slurm
+  partition: null                      # required, e.g. defq
+  time: "24:00:00"                     # default per array task
+  cpus_per_task: 4
+  mem_per_cpu_gb: 4
+  qos: null
+  job_name: megatron                   # jobs are megatron_tokenize, megatron_verify, ...
+  venv_path: null                      # e.g. /path/datadrove/.venv/bin/activate (or env_command / condaenv)
+  env_command: null
+  condaenv: null
+  sbatch_args: {}                      # e.g. {account: my_account, exclude: "node[1-2]"}
+  srun_args: {}
+  max_array_size: 1001                 # bigger stages are split into several job arrays
+  requeue: true
+  mail_user: null
+  logs_folder: null                    # default: <stage logging dir>/slurm_logs
+  tokenize: {cpus_per_task: 8}         # per stage: cpus_per_task, mem_per_cpu_gb, time, partition,
+  verify: {}                           #   tasks_per_job, sbatch_args (unset = the values above)
+  combine: {}
+  validate: {}
+  checks: {cpus_per_task: 1, time: "02:00:00"}

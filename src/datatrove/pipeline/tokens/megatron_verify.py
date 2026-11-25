@@ -21,13 +21,16 @@ Command line::
 
 import argparse
 import json
+import os
 import struct
 import sys
 from collections.abc import Iterable, Iterator
 
 import numpy as np
 
+from datatrove.data import DocumentsPipeline
 from datatrove.io import DataFolder, DataFolderLike, get_datafolder
+from datatrove.pipeline.base import PipelineStep
 from datatrove.pipeline.tokens.megatron_tokenizer import _INDEX_HEADER
 
 
@@ -125,6 +128,7 @@ def verify_megatron_output(
     input_folder: DataFolderLike | None = None,
     input_glob: str = "**/*.parquet",
     forbidden_ids: Iterable[int] = (),
+    manifest_names: list[str] | None = None,
 ) -> dict:
     """Verify the output of `MegatronTokenizer`.
 
@@ -134,6 +138,8 @@ def verify_megatron_output(
         input_folder: the text input, to check ``input rows == written + skipped`` (optional).
         input_glob: glob of the input files inside ``input_folder``.
         forbidden_ids: ids that must not appear inside any document (e.g. the tokenizer's special tokens).
+        manifest_names: only check these manifests (paths relative to ``idxbin``, e.g. ``manifests/00003.json``);
+            default all. Used to split the check over tasks (`MegatronOutputVerifier`).
 
     Returns:
         A dict with ``passed``, per-check results in ``checks``, ``totals``, ``buckets`` and the first ``problems``.
@@ -149,8 +155,9 @@ def verify_megatron_output(
     if pq_folder is not None:
         checks["parquet_matches_bin"] = _Check()
 
-    manifests = [json.loads(out.read_text(m)) for m in out.list_files("manifests", glob_pattern="*.json")]
-    if not manifests:
+    names = out.list_files("manifests", glob_pattern="*.json") if manifest_names is None else manifest_names
+    manifests = [json.loads(out.read_text(m)) for m in names]
+    if not manifests and manifest_names is None:
         checks["manifest_counts"].fail(problems, "no manifests found")
     totals = {"documents_written": 0, "documents_skipped": 0, "tokens_written": 0, "shards": 0}
     buckets: dict[str, dict] = {}
@@ -257,6 +264,111 @@ def verify_megatron_output(
         "buckets": buckets,
         "problems": problems,
     }
+
+
+def forbidden_ids_for_tokenizer(tokenizer: str) -> set[int]:
+    """Ids that must never come out of raw text: a HF ``tokenizer.json``'s added tokens, or a SentencePiece
+    ``.model``'s control pieces (BOS/EOS/PAD and unused controls)."""
+    if tokenizer.endswith(".model"):
+        import sentencepiece as spm
+
+        sp = spm.SentencePieceProcessor(model_file=tokenizer)
+        return {i for i in range(sp.vocab_size()) if sp.is_control(i)}
+    from datatrove.utils.tokenization import load_tokenizer
+
+    return {token["id"] for token in json.loads(load_tokenizer(tokenizer).to_str()).get("added_tokens", [])}
+
+
+class MegatronOutputVerifier(PipelineStep):
+    """`verify_megatron_output` split over datatrove tasks: rank ``r`` of ``N`` checks every ``N``-th manifest (one
+    manifest per tokenizer task) and writes ``<report_folder>/<r>.json``. Merge with `merge_verify_reports`.
+
+    Args:
+        idxbin: the tokenizer's ``output_folder``.
+        report_folder: where the per-rank reports go.
+        parquet: the tokenizer's ``parquet_folder`` (optional).
+        tokenizer: if set, its special ids (`forbidden_ids_for_tokenizer`) must not appear inside documents.
+    """
+
+    name = "✅ Megatron output verifier"
+    type = "🔢 - TOKENIZER"
+
+    def __init__(self, idxbin: str, report_folder: str, parquet: str | None = None, tokenizer: str | None = None):
+        super().__init__()
+        self.idxbin = idxbin
+        self.report_folder = report_folder
+        self.parquet = parquet
+        self.tokenizer = tokenizer
+
+    def run(self, data: DocumentsPipeline = None, rank: int = 0, world_size: int = 1) -> DocumentsPipeline:
+        """Check this rank's manifests and write its report."""
+        names = get_datafolder(self.idxbin).list_files("manifests", glob_pattern="*.json")[rank::world_size]
+        forbidden = forbidden_ids_for_tokenizer(self.tokenizer) if self.tokenizer else set()
+        with self.track_time(unit="task"):
+            result = verify_megatron_output(self.idxbin, self.parquet, forbidden_ids=forbidden, manifest_names=names)
+        result |= {"rank": rank, "world_size": world_size, "manifests": names}
+        self.stat_update("manifests", value=len(names))
+        self.stat_update("documents_checked", value=result["checks"]["bos_eos"]["documents_checked"])
+        os.makedirs(self.report_folder, exist_ok=True)
+        with open(os.path.join(self.report_folder, f"{rank:05d}.json"), "w") as f:
+            json.dump(result, f, indent=2)
+
+
+def merge_verify_reports(report_paths: list[str], expected_manifests: int | None = None) -> dict:
+    """Add up `MegatronOutputVerifier` reports of one run (the ``world_size`` of the newest report).
+
+    Args:
+        report_paths: per-rank JSON reports.
+        expected_manifests: number of manifests the reports must cover together (``None`` = no check).
+
+    Returns:
+        ``passed``, ``checks`` (failures added up), ``totals``, ``buckets``, ``problems`` and ``complete``.
+    """
+    loaded = []
+    for path in report_paths:
+        if os.path.isfile(path):
+            with open(path) as f:
+                loaded.append((os.path.getmtime(path), json.load(f)))
+    world = max(loaded, key=lambda x: x[0])[1]["world_size"] if loaded else 0
+    by_rank = {r["rank"]: r for _, r in loaded if r.get("world_size") == world}
+    totals = {"documents_written": 0, "documents_skipped": 0, "tokens_written": 0, "shards": 0}
+    buckets: dict[str, dict] = {}
+    checks: dict[str, dict] = {}
+    problems: list[str] = []
+    manifests = 0
+    for report in by_rank.values():
+        manifests += len(report["manifests"])
+        for key in totals:
+            totals[key] += report["totals"][key]
+        for name, bucket in report["buckets"].items():
+            target = buckets.setdefault(name, dict.fromkeys(totals, 0))
+            for key in totals:
+                target[key] += bucket[key]
+        for name, check in report["checks"].items():
+            merged = checks.setdefault(name, {"ok": True, "failures": 0})
+            merged["failures"] += check["failures"]
+            merged["ok"] = merged["ok"] and check["ok"]
+        problems += report["problems"][: _MAX_PROBLEMS - len(problems)]
+    complete = bool(by_rank) and sorted(by_rank) == list(range(world))
+    if expected_manifests is not None:
+        complete = complete and manifests == expected_manifests
+    if not manifests:
+        checks.setdefault("manifest_counts", {"ok": False, "failures": 1})["ok"] = False
+        problems.append("no manifests found")
+    return {
+        "passed": complete and all(c["ok"] for c in checks.values()),
+        "complete": complete,
+        "manifests": manifests,
+        "checks": checks,
+        "totals": totals,
+        "buckets": buckets,
+        "problems": problems,
+    }
+
+
+def count_input_rows(input_folder: DataFolderLike, input_glob: str = "**/*.parquet") -> int:
+    """Rows of every parquet file matching ``input_glob`` (from the parquet metadata)."""
+    return _count_input_rows(get_datafolder(input_folder), input_glob)
 
 
 def main(argv: list[str] | None = None) -> int:

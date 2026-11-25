@@ -695,7 +695,7 @@ class TestRealEkaTokenizers(_TmpDirTest):
 @require_yaml
 class TestExampleConfig(unittest.TestCase):
     def test_example_config_is_valid(self):
-        from datatrove.pipeline.tokens.megatron_config import load_config
+        from datatrove.pipeline.tokens.megatron_config import build_stage_executors, load_config
 
         path = os.path.join(
             os.path.dirname(__file__), "..", "..", "..", "examples", "megatron_tokenize", "config.yaml"
@@ -706,3 +706,18 @@ class TestExampleConfig(unittest.TestCase):
         self.assertEqual(
             (config.tokenizer.bos_id, config.tokenizer.eos_id, config.tokenizer.vocab_size), (1, 2, 256000)
         )
+        self.assertEqual((config.run.executor, config.slurm.tokenize.cpus_per_task), ("local", 8))
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        slurm = load_config(
+            path,
+            ["run.executor=slurm", "slurm.partition=defq", f"output.idxbin={tmp}/idx", "combine.enabled=true"],
+            check_paths=False,
+        )
+        executors = build_stage_executors(slurm)  # builds the job arrays, submits nothing
+        self.assertEqual(
+            [e.job_name for e in executors],
+            [f"megatron_{s}" for s in ("tokenize", "verify", "combine", "validate", "checks")],
+        )
+        self.assertEqual([e.cpus_per_task for e in executors], [8, 4, 4, 4, 1])
+        self.assertIs(executors[1].depends, executors[0])

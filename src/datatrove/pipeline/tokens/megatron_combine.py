@@ -471,19 +471,25 @@ def write_plan(path: str, tasks: list[MergeTask], data_config: str | None, targe
 
 
 class MegatronShardMerger(PipelineStep):
-    """Datatrove step that runs the merge tasks of a combiner config; task ``i`` runs on rank ``i % world_size``.
+    """Datatrove step that runs the merge tasks of a combiner config; merge task ``i`` runs on rank ``i % world_size``.
 
-    The plan is built once when the step is created (on the machine that launches the run), so every rank gets the
-    same tasks. Use as many datatrove tasks as there are merge tasks (``len(step.tasks)``) for full parallelism.
+    By default the plan is built when the step is created (on the machine that launches the run), so ``len(step.tasks)``
+    is known and can be used as the number of datatrove tasks. With ``lazy=True`` the plan is built when the step runs
+    instead (each rank builds the same plan from the files on disk), so the step can be submitted before the shards
+    exist, e.g. as a Slurm job that waits for the tokenizer; any number of datatrove tasks works.
 
     Args:
-        data_config: the combiner config, as a dict or a YAML path.
+        data_config: the combiner config, as a dict or a YAML path. ``None``: generated from ``idxbin_root``
+            (`config_from_idxbin`) when the plan is built.
         output_root: root folder of the merged shards (``combine_plan.json`` and ``combine_results/`` go here).
         target_size: max ``.bin`` size per merged shard (``None`` = one shard per category).
         output_basename: basename of the merged shards.
         overwrite: replace existing merged shards (otherwise they are skipped).
         dry_run: only plan.
         multimodal: the inputs carry per-sequence modes.
+        lazy: build the plan when the step runs.
+        idxbin_root: tokenizer output to generate the config from (with ``data_config=None``).
+        name: source name of the generated config (default: the ``idxbin_root`` folder name).
     """
 
     name = "🧩 Megatron shard merger"
@@ -491,31 +497,64 @@ class MegatronShardMerger(PipelineStep):
 
     def __init__(
         self,
-        data_config: dict | str,
+        data_config: dict | str | None,
         output_root: str,
         target_size: str | int | None = None,
         output_basename: str = "merged",
         overwrite: bool = False,
         dry_run: bool = False,
         multimodal: bool = False,
+        lazy: bool = False,
+        idxbin_root: str | None = None,
+        name: str | None = None,
     ):
         super().__init__()
+        if data_config is None and idxbin_root is None:
+            raise ValueError("give data_config or idxbin_root")
+        parse_size(target_size)
         self.data_config_path = data_config if isinstance(data_config, str) else None
         if isinstance(data_config, str):
             import yaml
 
             with open(data_config) as f:
                 data_config = yaml.safe_load(f)
-        if not isinstance(data_config, dict):
+        if data_config is not None and not isinstance(data_config, dict):
             raise ValueError("data_config must be a mapping")
+        self.data_config = data_config
+        self.idxbin_root = idxbin_root
+        self.source_name = name
         self.output_root = str(output_root)
         self.target_size = target_size
+        self.output_basename = output_basename
         self.overwrite = overwrite
         self.dry_run = dry_run
         self.multimodal = multimodal
-        self.tasks = plan_combine(data_config, self.output_root, target_size, output_basename)
-        write_plan(os.path.join(self.output_root, "combine_plan.json"), self.tasks, self.data_config_path, target_size)
-        logger.info(f"combine plan: {len(self.tasks)} merge task(s) -> {self.output_root}/combine_plan.json")
+        self.lazy = lazy
+        self._tasks: list[MergeTask] | None = None
+        if not lazy:
+            self._tasks = self.plan(write=True)
+
+    def plan(self, write: bool = False) -> list[MergeTask]:
+        """Build the merge tasks from the files on disk (and write ``combine_plan.json`` if ``write``)."""
+        config = (
+            self.data_config
+            if self.data_config is not None
+            else config_from_idxbin(self.idxbin_root, self.source_name)
+        )
+        tasks = plan_combine(config, self.output_root, self.target_size, self.output_basename)
+        if write:
+            write_plan(
+                os.path.join(self.output_root, "combine_plan.json"), tasks, self.data_config_path, self.target_size
+            )
+            logger.info(f"combine plan: {len(tasks)} merge task(s) -> {self.output_root}/combine_plan.json")
+        return tasks
+
+    @property
+    def tasks(self) -> list[MergeTask]:
+        """The merge tasks (built now if the step is lazy and has not run yet)."""
+        if self._tasks is None:
+            self._tasks = self.plan()
+        return self._tasks
 
     def run(self, data: DocumentsPipeline = None, rank: int = 0, world_size: int = 1) -> DocumentsPipeline:
         """Run this rank's merge tasks and write ``combine_results/<rank>.json``.
@@ -523,6 +562,8 @@ class MegatronShardMerger(PipelineStep):
         Raises:
             RuntimeError: if any of this rank's tasks failed.
         """
+        if self.lazy:
+            self._tasks = self.plan(write=rank == 0)
         results = []
         for task in self.tasks[rank::world_size]:
             with self.track_time(unit="task"):
@@ -531,19 +572,25 @@ class MegatronShardMerger(PipelineStep):
             self.stat_update(result["status"])
             self.stat_update("input_bin_bytes", value=task.total_bin_bytes)
         os.makedirs(os.path.join(self.output_root, "combine_results"), exist_ok=True)
+        report = {"rank": rank, "world_size": world_size, "plan_tasks": len(self.tasks), "results": results}
         with open(os.path.join(self.output_root, "combine_results", f"{rank:05d}.json"), "w") as f:
-            json.dump(results, f, indent=2, sort_keys=True)
+            json.dump(report, f, indent=2, sort_keys=True)
         errors = [r for r in results if r["status"] == "error"]
         if errors:
             raise RuntimeError(f"{len(errors)} merge task(s) failed: {[e['error'] for e in errors]}")
 
 
 def combine_results(output_root: str) -> dict:
-    """Totals over ``combine_results/*.json``: tasks per status, merged shards, ``.bin`` bytes."""
-    results = []
+    """Totals over ``combine_results/*.json`` of one run (the ``world_size`` of the newest report): tasks per status,
+    merged shards, ``.bin`` bytes, errors, and ``complete`` (every rank reported and every planned task ran)."""
+    loaded = []
     for path in sorted(glob.glob(os.path.join(output_root, "combine_results", "*.json"))):
         with open(path) as f:
-            results += json.load(f)
+            loaded.append((os.path.getmtime(path), json.load(f)))
+    world = max(loaded, key=lambda x: x[0])[1]["world_size"] if loaded else 0
+    by_rank = {r["rank"]: r for _, r in loaded if r.get("world_size") == world}
+    results = [result for report in by_rank.values() for result in report["results"]]
+    planned = {report["plan_tasks"] for report in by_rank.values()}
     shards = sorted(glob.glob(os.path.join(output_root, "**", "*.bin"), recursive=True))
     statuses: dict[str, int] = {}
     for r in results:
@@ -555,6 +602,7 @@ def combine_results(output_root: str) -> dict:
         "merged_shards": len(shards),
         "bin_bytes": sum(os.path.getsize(s) for s in shards),
         "errors": [r for r in results if r["status"] == "error"],
+        "complete": bool(by_rank) and sorted(by_rank) == list(range(world)) and planned == {len(results)},
     }
 
 

@@ -173,6 +173,8 @@ class MegatronShardValidator(PipelineStep):
         max_failures: failure records kept per rank.
         shard_prefix: validate only this shard (path without extension).
         follow_symlinks: follow symlinked folders while searching.
+        lazy: find the shards when the step runs instead of when it is created (so it can be submitted before the
+            shards exist, e.g. as a Slurm job waiting for the tokenizer or combiner).
     """
 
     name = "🔎 Megatron shard validator"
@@ -195,6 +197,7 @@ class MegatronShardValidator(PipelineStep):
         max_failures: int = 200,
         shard_prefix: str | None = None,
         follow_symlinks: bool = True,
+        lazy: bool = False,
     ):
         super().__init__()
         if not 0.0 <= decode_rate <= 1.0:
@@ -203,9 +206,7 @@ class MegatronShardValidator(PipelineStep):
             raise ValueError("decode_rate / num_decode_samples need a tokenizer")
         if chunk_size < 1 or vocab_size < 1 or max_failures < 0 or num_decode_samples < 0:
             raise ValueError("chunk_size and vocab_size must be >= 1, max_failures and num_decode_samples >= 0")
-        if not os.path.isdir(data_root):
-            raise ValueError(f"data root is not a directory: {data_root}")
-        self.data_root = os.path.realpath(data_root)
+        self.data_root = data_root
         self.output_folder = str(output_folder)
         self.vocab_size = vocab_size
         self.bos_id = bos_id
@@ -215,32 +216,55 @@ class MegatronShardValidator(PipelineStep):
         self.num_decode_samples = num_decode_samples
         self.decode_sample_seed = decode_sample_seed
         self.decode_sample_chars = decode_sample_chars
+        self.chunk_size = chunk_size
+        self.max_docs_per_shard = max_docs_per_shard
         self.max_failures = max_failures
+        self.shard_prefix = shard_prefix
+        self.follow_symlinks = follow_symlinks
+        self.lazy = lazy
+        self.mode = "fast (numpy only)" if decode_rate <= 0.0 else f"decode {decode_rate * 100:.4g}% of docs"
+        self.shards: list[tuple[str, int]] = []
+        self.chunks: list[tuple[str, int, int, int]] = []  # prefix, start, end, global offset of the shard
+        if not lazy:
+            self.plan()
+
+    def plan(self) -> None:
+        """Find the shards, count their documents and split them into chunks.
+
+        Raises:
+            ValueError: if the data root is missing or holds no complete shard.
+        """
+        if not os.path.isdir(self.data_root):
+            raise ValueError(f"data root is not a directory: {self.data_root}")
         prefixes = (
-            [os.path.realpath(shard_prefix)] if shard_prefix else discover_shard_prefixes(data_root, follow_symlinks)
+            [os.path.realpath(self.shard_prefix)]
+            if self.shard_prefix
+            else discover_shard_prefixes(self.data_root, self.follow_symlinks)
         )
         if not prefixes:
-            raise ValueError(f"no paired *.bin + *.idx shards found under {data_root}")
-        self.shards: list[tuple[str, int]] = []
+            raise ValueError(f"no paired *.bin + *.idx shards found under {self.data_root}")
+        self.shards = []
         for prefix in prefixes:
             if not (os.path.isfile(prefix + ".bin") and os.path.isfile(prefix + ".idx")):
                 raise ValueError(f"missing .bin or .idx for prefix {prefix}")
             with open(prefix + ".idx", "rb") as f:
                 head = f.read(34)
             n_docs = struct.unpack("<Q", head[18:26])[0] if len(head) == 34 else 0
-            self.shards.append((prefix, n_docs if max_docs_per_shard is None else min(n_docs, max_docs_per_shard)))
+            limit = self.max_docs_per_shard
+            self.shards.append((prefix, n_docs if limit is None else min(n_docs, limit)))
         self.total_bin_bytes = sum(os.path.getsize(p + ".bin") for p, _ in self.shards)
         self.total_idx_bytes = sum(os.path.getsize(p + ".idx") for p, _ in self.shards)
-        self.chunks: list[tuple[str, int, int, int]] = []  # prefix, start, end, global offset of the shard
+        self.chunks = []
         offset = 0
         for prefix, n_docs in self.shards:
-            for start in range(0, n_docs, chunk_size):
-                self.chunks.append((prefix, start, min(start + chunk_size, n_docs), offset))
+            for start in range(0, n_docs, self.chunk_size):
+                self.chunks.append((prefix, start, min(start + self.chunk_size, n_docs), offset))
             offset += n_docs
-        self.mode = "fast (numpy only)" if decode_rate <= 0.0 else f"decode {decode_rate * 100:.4g}% of docs"
 
     def run(self, data: DocumentsPipeline = None, rank: int = 0, world_size: int = 1) -> DocumentsPipeline:
         """Validate this rank's chunks and write its report."""
+        if self.lazy:
+            self.plan()
         n = len(self.chunks)
         my_chunks = self.chunks[rank * n // world_size : (rank + 1) * n // world_size]
         decode_fn = (
@@ -309,7 +333,7 @@ class MegatronShardValidator(PipelineStep):
                 )
                 logger.info(f"[decode sample] {prefix}#{local_index} ({len(ids)} tokens): {text[:200]!r}")
         report = {
-            "data_root": self.data_root,
+            "data_root": os.path.realpath(self.data_root),
             "total_checked": totals["checked"],
             "total_failed": totals["failed"],
             "total_tokens_checked": totals["tokens"],
