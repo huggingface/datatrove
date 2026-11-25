@@ -811,3 +811,65 @@ class TestSlurmPipeline(_PipelineBase):
         ):
             with self.subTest(sections=sections), self.assertRaises(ConfigError):
                 load_config(self.slurm_config(**sections))
+
+
+@require_sentencepiece
+@require_pyarrow
+@require_yaml
+class TestTokenizerThreads(_PipelineBase):
+    def test_resolve(self):
+        from unittest import mock
+
+        from datatrove.pipeline.tokens.megatron_config import load_config, resolve_tokenizer_threads
+
+        with mock.patch("datatrove.pipeline.tokens.megatron_config.available_cpus", return_value=112):
+            cases = [
+                ({"run": {"tasks": 224, "workers": 56}}, "local", 2),
+                ({"run": {"tasks": 224, "workers": -1}}, "local", 1),  # 112 workers on 112 CPUs
+                ({"run": {"tasks": 4, "workers": -1}}, "local", 28),  # only 4 tasks at once
+                ({"run": {"tasks": 4, "tokenizer_threads": 3}}, "local", 3),
+                ({"run": {"tasks": 4, "tokenizer_threads": -1}}, "local", None),  # library default
+                ({"run": {"tasks": 4, "spm_threads": 5}}, "local", 5),  # old setting still works
+                ({"run": {"tasks": 4}, "slurm": {"partition": "p", "tokenize": {"cpus_per_task": 8}}}, "slurm", 8),
+                ({"run": {"tasks": 4}, "slurm": {"partition": "p", "cpus_per_task": 6}}, "slurm", 6),
+            ]
+            for sections, executor, expected in cases:
+                with self.subTest(sections=sections):
+                    config = load_config(self.config(**sections))
+                    self.assertEqual(resolve_tokenizer_threads(config, executor), expected)
+
+    def test_invalid(self):
+        from datatrove.pipeline.tokens.megatron_config import ConfigError, load_config
+
+        for value in (0, -2, "fast"):
+            with self.subTest(value=value), self.assertRaises(ConfigError):
+                load_config(self.config(run={"tokenizer_threads": value}))
+
+    def test_threads_do_not_change_the_output(self):
+        from datatrove.pipeline.tokens.megatron_config import main
+
+        outputs = []
+        for threads in (1, 4, "auto", -1):
+            for folder in ("idx", "pq"):
+                shutil.rmtree(self.p(folder), ignore_errors=True)
+            path = self.config(run={"tokenizer_threads": threads}, combine={"enabled": False})
+            self.assertEqual(main(["--config", path]), 0)
+            files = {}
+            for d, _, names in os.walk(self.p("idx")):
+                for n in names:
+                    if n.endswith((".bin", ".idx", ".uuids.txt")):
+                        with open(os.path.join(d, n), "rb") as f:
+                            files[os.path.relpath(os.path.join(d, n), self.p("idx"))] = f.read()
+            with open(self.p("idx", "topic", "manifests", "00000.json")) as f:
+                manifest = json.load(f)
+            if threads == -1:
+                self.assertIsNone(manifest["tokenizer_threads"])  # library default
+            else:
+                self.assertEqual(
+                    manifest["tokenizer_threads"],
+                    threads if isinstance(threads, int) else manifest["tokenizer_threads"],
+                )
+                self.assertGreaterEqual(manifest["tokenizer_threads"], 1)
+            outputs.append(files)
+        self.assertTrue(all(o == outputs[0] for o in outputs[1:]))
+        self.assertTrue(outputs[0])

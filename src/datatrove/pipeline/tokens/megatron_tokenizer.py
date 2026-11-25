@@ -542,7 +542,9 @@ class MegatronTokenizer(PipelineStep):
         default_bucket: bucket used when there is no split.
         min_tokens: skip documents with fewer tokens than this, counting BOS and EOS (minimum 3).
         batch_size: texts encoded per tokenizer call.
-        spm_threads: sentencepiece threads per worker (-1 = sentencepiece default).
+        spm_threads: sentencepiece threads per worker (-1 = sentencepiece default); ``num_threads`` overrides it.
+        num_threads: tokenizer threads per task, for both backends (sentencepiece ``num_threads``, HF
+            ``RAYON_NUM_THREADS``). ``None`` = each library's default (all CPUs). Only speed changes, never the ids.
         parquet_rows_per_file: rows per tokenized parquet file.
         parquet_row_group_size: rows per parquet row group.
         save_uuids: write a ``.uuids.txt`` next to each shard (document order).
@@ -574,6 +576,7 @@ class MegatronTokenizer(PipelineStep):
         min_tokens: int = 3,
         batch_size: int = 1000,
         spm_threads: int = -1,
+        num_threads: int | None = None,
         parquet_rows_per_file: int = 10000,
         parquet_row_group_size: int = 2048,
         save_uuids: bool = True,
@@ -616,7 +619,10 @@ class MegatronTokenizer(PipelineStep):
         self.default_bucket = default_bucket
         self.min_tokens = min_tokens
         self.batch_size = batch_size
+        if num_threads is not None and num_threads < 1:
+            raise ValueError(f"num_threads must be >= 1 or None, got {num_threads}")
         self.spm_threads = spm_threads
+        self.num_threads = num_threads
         self.parquet_rows_per_file = parquet_rows_per_file
         self.parquet_row_group_size = parquet_row_group_size
         self.save_uuids = save_uuids
@@ -641,7 +647,7 @@ class MegatronTokenizer(PipelineStep):
                     f"tokenizer {self.tokenizer_name_or_path} sha256 is {actual}, expected {self.tokenizer_sha256}"
                 )
         if self.tokenizer_backend == "sentencepiece":
-            backend = _SentencePieceBackend(self.tokenizer_name_or_path, self.spm_threads)
+            backend = _SentencePieceBackend(self.tokenizer_name_or_path, self.num_threads or self.spm_threads)
             model_bos, model_eos = backend.special_token_ids()
             if (model_bos, model_eos) != (self.bos_id, self.eos_id):
                 raise ValueError(
@@ -679,6 +685,11 @@ class MegatronTokenizer(PipelineStep):
             rank: this task's rank (used in the file names).
             world_size: total number of tasks.
         """
+        if self.num_threads and self.tokenizer_backend == "huggingface":
+            # HF tokenizers' thread pool reads this when it starts (first encode_batch in this process)
+            import os
+
+            os.environ["RAYON_NUM_THREADS"] = str(self.num_threads)
         tokenizer = self.load_tokenizer()
         vocab_size = tokenizer.vocab_size
         token_size = 4 if vocab_size > np.iinfo(np.uint16).max + 1 else 2
@@ -760,6 +771,8 @@ class MegatronTokenizer(PipelineStep):
             "tokenizer": self.tokenizer_name_or_path,
             "tokenizer_backend": tokenizer.name,
             "tokenizer_library_version": tokenizer.version,
+            "tokenizer_threads": self.num_threads
+            or (self.spm_threads if tokenizer.name == "sentencepiece" and self.spm_threads != -1 else None),
             "tokenizer_sha256": _file_sha256(self.tokenizer_name_or_path),
             "protect_special_tokens": self.protect_special_tokens if tokenizer.name == "huggingface" else None,
             "bos_id": self.bos_id,

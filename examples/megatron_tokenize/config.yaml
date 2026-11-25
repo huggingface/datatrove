@@ -17,7 +17,8 @@ output:
   parquet: /data/tokenized/my_topic    # <bucket>/tokenized_<rank>_<part>.parquet; null = not written
   logging_dir: null                    # default: <idxbin>/_datatrove_logs (do not share between runs)
 tokenizer:
-  path: /models/eka_hf_tokenizer/tokenizer.json   # HF tokenizer.json, or a SentencePiece .model
+  #path: /projects/data/teams/coom_team/aamod.thakur/Model/Eka_SFT/eka_hf_tokenizer/tokenizer.json   # HF tokenizer.json
+  path: /projects/data/home_backup2/sandipan/Data_Processing/final/tokenizer/multidomain_v_200_spm_unigram_256000_vocab.model   # SentencePiece .model
   backend: auto                        # auto (.model -> sentencepiece, else huggingface) | huggingface | sentencepiece
   vocab_size: 256000                   # checked against the tokenizer; null = no check
   bos_id: 1
@@ -35,8 +36,8 @@ filter:
   min_tokens: 3                        # including BOS/EOS
 run:
   tasks: 1                             # input files are split across tasks; keep it fixed to resume a run
-  workers: -1                          # tasks at the same time per node (-1 = all)
-  spm_threads: -1                      # sentencepiece threads per worker
+  workers: -1                          # tasks at the same time per machine (-1 = one per CPU, at most tasks)
+  tokenizer_threads: auto              # threads per task, HF and .model (auto = CPUs / workers; slurm: cpus_per_task)
   batch_size: 1000
   executor: local                      # local | slurm
 verify:                                # check .bin/.idx vs parquet, manifests and special ids (split by manifest)

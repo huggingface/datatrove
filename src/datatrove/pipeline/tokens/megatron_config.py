@@ -33,7 +33,7 @@ Example config (every key except ``input.path``, ``output.idxbin`` and ``tokeniz
     run:
       tasks: 1                          # keep it the same to resume a run
       workers: -1
-      spm_threads: -1
+      tokenizer_threads: auto           # threads per task, both tokenizers (auto = CPUs / workers)
       batch_size: 1000
 
 Run it::
@@ -163,7 +163,11 @@ class RunConfig:
         tasks: total datatrove tasks (input files are split across them); keep it fixed to resume.
         workers: tasks run at the same time (local: per machine, -1 = all CPUs; slurm: array tasks at once, -1 = no
             limit).
-        spm_threads: sentencepiece threads per worker (-1 = sentencepiece default).
+        spm_threads: old name of ``tokenizer_threads`` for the ``.model`` (used if set and ``tokenizer_threads`` is
+            ``auto``).
+        tokenizer_threads: tokenizer threads per task, for both tokenizers. ``auto`` = CPUs / tasks at the same time
+            (local) or the tokenize stage's ``cpus_per_task`` (slurm); a number = that many; ``-1`` = the library's
+            default (all CPUs in every task). Only speed changes, never the output.
         batch_size: texts encoded per tokenizer call.
         executor: ``local`` (this machine) or ``slurm`` (submit every stage as a Slurm job array, see ``slurm``).
     """
@@ -171,6 +175,7 @@ class RunConfig:
     tasks: int = 1
     workers: int = -1
     spm_threads: int = -1
+    tokenizer_threads: int | str = "auto"
     batch_size: int = 1000
     executor: str = "local"
 
@@ -435,6 +440,9 @@ def validate_config(config: MegatronTokenizeConfig, check_paths: bool = True) ->
         raise ConfigError(f"run.workers must be -1 or >= 1, got {run.workers}")
     if run.spm_threads != -1 and run.spm_threads < 1:
         raise ConfigError(f"run.spm_threads must be -1 or >= 1, got {run.spm_threads}")
+    threads = run.tokenizer_threads
+    if threads != "auto" and (isinstance(threads, str) or (threads != -1 and threads < 1)):
+        raise ConfigError(f"run.tokenizer_threads must be auto, -1 or >= 1, got {threads!r}")
     if config.input.limit != -1 and config.input.limit < 1:
         raise ConfigError(f"input.limit must be -1 or >= 1, got {config.input.limit}")
     if run.executor not in ("local", "slurm"):
@@ -517,11 +525,50 @@ def load_config(path: str, overrides: list[str] | None = None, check_paths: bool
     return config
 
 
-def build_pipeline(config: MegatronTokenizeConfig) -> list:
+def available_cpus() -> int:
+    """CPUs this process may use (respects Slurm / taskset limits)."""
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:  # not Linux
+        return os.cpu_count() or 1
+
+
+def local_workers(config: MegatronTokenizeConfig, tasks: int, workers: int | None = None) -> int:
+    """Tasks run at the same time on this machine: ``workers`` (``-1`` = one per CPU), never more than ``tasks``."""
+    workers = config.run.workers if workers is None else workers
+    return max(1, min(tasks, available_cpus() if workers == -1 else workers))
+
+
+def resolve_tokenizer_threads(
+    config: MegatronTokenizeConfig, executor: str | None = None, parallel_tasks: int | None = None
+) -> int | None:
+    """Threads per tokenize task for ``run.tokenizer_threads`` (``None`` = the library's default).
+
+    Args:
+        config: a validated config.
+        executor: ``local`` or ``slurm`` (default: ``run.executor``).
+        parallel_tasks: tokenize tasks running at the same time on this machine (local only).
+    """
+    run = config.run
+    threads = run.tokenizer_threads
+    if threads == -1:
+        return None
+    if threads != "auto":
+        return int(threads)
+    if run.spm_threads != -1:  # old setting, kept working
+        return run.spm_threads
+    if (executor or run.executor) == "slurm":
+        return config.slurm.tokenize.cpus_per_task or config.slurm.cpus_per_task
+    parallel = parallel_tasks or local_workers(config, run.tasks)
+    return max(1, available_cpus() // parallel)
+
+
+def build_pipeline(config: MegatronTokenizeConfig, tokenizer_threads: int | None = None) -> list:
     """Build ``[ParquetReader, MegatronTokenizer]`` from a config.
 
     Args:
         config: a validated config.
+        tokenizer_threads: threads per task (see `resolve_tokenizer_threads`; ``None`` = the library's default).
 
     Returns:
         The pipeline steps.
@@ -554,6 +601,7 @@ def build_pipeline(config: MegatronTokenizeConfig) -> list:
             min_tokens=config.filter.min_tokens,
             batch_size=config.run.batch_size,
             spm_threads=config.run.spm_threads,
+            num_threads=tokenizer_threads,
             parquet_rows_per_file=shard.parquet_rows_per_file,
             parquet_row_group_size=shard.parquet_row_group_size,
             save_uuids=shard.save_uuids,
@@ -593,10 +641,11 @@ def build_executor(config: MegatronTokenizeConfig, node_rank: int = 0, node_coun
     logging_dir = config.output.logging_dir or f"{config.output.idxbin}/_datatrove_logs"
     if node_count > 1:
         logging_dir = f"{logging_dir}/node_{node_rank:03d}"
+    workers = local_workers(config, local_tasks)
     return LocalPipelineExecutor(
-        pipeline=build_pipeline(config),
+        pipeline=build_pipeline(config, resolve_tokenizer_threads(config, "local", workers)),
         tasks=config.run.tasks,
-        workers=config.run.workers,
+        workers=workers,
         logging_dir=logging_dir,
         local_tasks=local_tasks,
         local_rank_offset=offset,
@@ -752,13 +801,16 @@ class MegatronPipelineChecks(PipelineStep):
             raise RuntimeError(f"pipeline checks failed: {failed} (see {path})")
 
 
-def stage_pipelines(config: MegatronTokenizeConfig, stages: tuple[str, ...] = STAGES) -> list[tuple[str, list, int]]:
+def stage_pipelines(
+    config: MegatronTokenizeConfig, stages: tuple[str, ...] = STAGES, executor: str | None = None
+) -> list[tuple[str, list, int]]:
     """``(stage, pipeline steps, tasks)`` of every enabled stage, in order. Combine and validate plan when they run
     (``lazy``), so they can be submitted before the shards exist.
 
     Args:
         config: a validated config.
         stages: stages to include (disabled stages are left out).
+        executor: ``local`` or ``slurm`` (default: ``run.executor``), for ``run.tokenizer_threads: auto``.
     """
     from datatrove.pipeline.tokens.megatron_combine import MegatronShardMerger
     from datatrove.pipeline.tokens.megatron_validate import MegatronShardValidator
@@ -767,7 +819,8 @@ def stage_pipelines(config: MegatronTokenizeConfig, stages: tuple[str, ...] = ST
     tok, val, comb = config.tokenizer, config.validate, config.combine
     out = []
     if "tokenize" in stages:
-        out.append(("tokenize", build_pipeline(config), config.run.tasks))
+        threads = resolve_tokenizer_threads(config, executor, local_workers(config, config.run.tasks))
+        out.append(("tokenize", build_pipeline(config, threads), config.run.tasks))
     if "verify" in stages and config.verify.enabled:
         verifier = MegatronOutputVerifier(
             config.output.idxbin,
@@ -832,17 +885,20 @@ def build_stage_executors(
     """
     executor = executor or config.run.executor
     executors: list = []
-    for stage, pipeline, tasks in stage_pipelines(config, stages):
+    for stage, pipeline, tasks in stage_pipelines(config, stages, executor):
         workers = _stage_workers(config, stage)
         logging_dir = stage_logging_dir(config, stage)
         depends = executors[-1] if executors else None
         if executor == "local":
             from datatrove.executor import LocalPipelineExecutor
 
-            local_workers = min(tasks, os.cpu_count() or 1) if workers == -1 else min(workers, tasks)
             executors.append(
                 LocalPipelineExecutor(
-                    pipeline, tasks=tasks, workers=local_workers, logging_dir=logging_dir, depends=depends
+                    pipeline,
+                    tasks=tasks,
+                    workers=local_workers(config, tasks, workers),
+                    logging_dir=logging_dir,
+                    depends=depends,
                 )
             )
         elif executor == "slurm":
