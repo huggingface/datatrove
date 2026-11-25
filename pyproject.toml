@@ -98,6 +98,13 @@ inference = [
 ray = [
   "ray[default]",
 ]
+tokenization = [
+  # MegatronTokenizer: SentencePiece .model or HF tokenizer.json -> Megatron .bin/.idx (+ tokenized parquet)
+  "sentencepiece==0.2.1",  # pinned: 0.2.2 splits ~0.7% of EKA documents differently
+  "tokenizers==0.23.3",  # pinned: the HF backend's ids were validated with this version
+  "pyarrow",
+  "pyyaml",
+]
 quality = [
   "ruff>=0.1.5",
 ]
@@ -110,6 +117,7 @@ testing = [
   "datatrove[ray]",
   "datatrove[inference]",
   "datatrove[decont]",
+  "datatrove[tokenization]",
   # Flask doesn't have correct dependencies on werkzeug, causing issues, thus we pin flask 3.1 (which currently works) to avoid it
   "flask>=3.1.0",
   "hypothesis",

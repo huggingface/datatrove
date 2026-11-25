@@ -1,0 +1,36 @@
+# MegatronTokenizer: text parquet (uuid, text, quality_label) -> Megatron .bin/.idx + tokenized parquet
+#   python -m datatrove.pipeline.tokens.megatron_config --config config.yaml [--set run.tasks=64 ...]
+# Only input.path, output.idxbin and tokenizer.path are required; everything else shows its default.
+input:
+  path: /data/text/my_topic            # folder with the text parquet files
+  glob: "**/*.parquet"
+  text_key: text
+  id_key: uuid
+  quality_key: quality_label           # high/medium -> high/, anything else -> low/; null = no split
+  limit: -1                            # max documents per task (testing)
+output:
+  idxbin: /data/idxbin/my_topic        # <bucket>/<rank>_<shard>.bin/.idx/.uuids.txt + manifests/
+  parquet: /data/tokenized/my_topic    # <bucket>/tokenized_<rank>_<part>.parquet; null = not written
+  logging_dir: null                    # default: <idxbin>/_datatrove_logs (do not share between runs)
+tokenizer:
+  path: /models/eka_hf_tokenizer/tokenizer.json   # HF tokenizer.json, or a SentencePiece .model
+  backend: auto                        # auto (.model -> sentencepiece, else huggingface) | huggingface | sentencepiece
+  vocab_size: 256000                   # checked against the tokenizer; null = no check
+  bos_id: 1
+  eos_id: 2
+  bos_token: <BOS>                     # HF only: must have id bos_id; null = no check
+  eos_token: <EOS>
+  protect_special_tokens: true         # HF only: <EOS>, <user>, <think>, ... inside the text stay plain text
+  sha256: null                         # pin the exact tokenizer file (sha256sum tokenizer.json)
+sharding:
+  target_shard_size: 20GB              # max .bin per shard (GB = 1000^3, GiB = 1024^3); null/0 = one per task
+  parquet_rows_per_file: 10000
+  parquet_row_group_size: 2048
+  save_uuids: true
+filter:
+  min_tokens: 3                        # including BOS/EOS
+run:
+  tasks: 1                             # input files are split across tasks; keep it fixed to resume a run
+  workers: -1                          # tasks at the same time per node (-1 = all)
+  spm_threads: -1                      # sentencepiece threads per worker
+  batch_size: 1000

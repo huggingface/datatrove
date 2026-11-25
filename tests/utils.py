@@ -151,3 +151,19 @@ def require_pandas(test_case):
     except ImportError:
         test_case = unittest.skip("test requires pandas")(test_case)
     return test_case
+
+
+def require_sentencepiece(test_case):
+    try:
+        import sentencepiece  # noqa: F401
+    except ImportError:
+        test_case = unittest.skip("test requires sentencepiece")(test_case)
+    return test_case
+
+
+def require_yaml(test_case):
+    try:
+        import yaml  # noqa: F401
+    except ImportError:
+        test_case = unittest.skip("test requires pyyaml")(test_case)
+    return test_case

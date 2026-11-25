@@ -35,6 +35,7 @@ Local, remote and other file systems are supported through [fsspec](https://file
   * [Extracting text](#extracting-text)
   * [Filtering data](#filtering-data)
   * [Saving data](#saving-data)
+  * [Tokenizing for Megatron](#tokenizing-for-megatron)
   * [Deduplicating data](#deduplicating-data)
   * [Summary Statistics](#summary-statistics)
   * [Custom blocks](#custom-blocks)
@@ -530,6 +531,35 @@ writer = HuggingFaceBucketWriter(
 
 Bucket URLs also work as `logging_dir` on any executor, e.g.
 `logging_dir="hf://buckets/myorg/my-bucket/logs/v1"`.
+
+### Tokenizing for Megatron
+`MegatronTokenizer` turns text into Megatron-LM `.bin/.idx` files in one pass, with a SentencePiece `.model` or a
+HuggingFace `tokenizer.json` (`pip install "datatrove[tokenization]"`). Each document is written as
+`[BOS] + ids + [EOS]` (int32 for vocabularies over 65536), and the same tokens can also be written to a tokenized
+parquet (`uuid, tokens, num_tokens`). Documents are split into `high`/`low` folders by `quality_label` (or your own
+`bucket_fn`), shards roll over at `target_shard_size` without splitting documents, and empty or too-short documents
+are skipped and counted in `<output>/manifests/<rank>.json`. With a HF tokenizer, special tokens written inside the
+text (`<EOS>`, `<user>`, ...) are tokenized as plain text (`protect_special_tokens=True`).
+
+```python
+from datatrove.executor import LocalPipelineExecutor
+from datatrove.pipeline.readers import ParquetReader
+from datatrove.pipeline.tokens import EmptyTextAdapter, MegatronTokenizer
+
+LocalPipelineExecutor(
+    pipeline=[
+        ParquetReader("data/text/", id_key="uuid", adapter=EmptyTextAdapter()),
+        MegatronTokenizer("data/idxbin/", "tokenizer.json", parquet_folder="data/tokenized/", vocab_size=256000),
+    ],
+    tasks=8,
+).run()
+```
+
+The same run from a YAML config ([example](examples/megatron_tokenize/config.yaml)), then a check of the output:
+```bash
+python -m datatrove.pipeline.tokens.megatron_config --config config.yaml --set run.tasks=64
+python -m datatrove.pipeline.tokens.megatron_verify --idxbin data/idxbin --parquet data/tokenized --input data/text
+```
 
 ### Deduplicating data
 For deduplication check the examples [minhash_deduplication.py](examples/minhash_deduplication.py), [sentence_deduplication.py](examples/sentence_deduplication.py) and [exact_substrings.py](examples/exact_substrings.py).
