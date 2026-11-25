@@ -555,11 +555,28 @@ LocalPipelineExecutor(
 ).run()
 ```
 
-The same run from a YAML config ([example](examples/megatron_tokenize/config.yaml)), then a check of the output:
+The same run from a YAML config ([example](examples/megatron_tokenize/config.yaml)). With its `combine` and
+`validate` sections, one command tokenizes, merges the shards (optional), checks every document and compares the
+totals, ending with `RESULT: PASS` or `FAIL` (`<idxbin>/pipeline_summary.json`):
 ```bash
 python -m datatrove.pipeline.tokens.megatron_config --config config.yaml --set run.tasks=64
-python -m datatrove.pipeline.tokens.megatron_verify --idxbin data/idxbin --parquet data/tokenized --input data/text
+# multi-node: --stage tokenize on every node, then --stage finish once (examples/megatron_tokenize/run.slurm)
 ```
+
+The steps can also be run on their own:
+```bash
+# check the tokenizer output against its parquet and input
+python -m datatrove.pipeline.tokens.megatron_verify --idxbin data/idxbin --parquet data/tokenized --input data/text
+# merge .bin/.idx shards from a combiner config (data.sources -> name/topic/quality -> paths globs)
+python -m datatrove.pipeline.tokens.megatron_combine --data-config combine.yaml --output-root data/combined [--target-size 16GB]
+# check every document of all shards under a folder (optionally decode a fraction with the tokenizer)
+python -m datatrove.pipeline.tokens.megatron_validate --data-root data/combined --vocab-size 256000 \
+    [--tokenizer tokenizer.json --decode-rate 0.01 --num-decode-samples 5]
+python -m datatrove.pipeline.tokens.megatron_validate --data-root data/combined --tokenizer tokenizer.json --inspect 3
+```
+`MegatronShardMerger` writes the same bytes as Megatron-Core's `IndexedDatasetBuilder` merge, and
+`MegatronShardValidator` checks each document (length > 2, ids in range, BOS first, EOS last); both run on any
+datatrove executor.
 
 ### Deduplicating data
 For deduplication check the examples [minhash_deduplication.py](examples/minhash_deduplication.py), [sentence_deduplication.py](examples/sentence_deduplication.py) and [exact_substrings.py](examples/exact_substrings.py).

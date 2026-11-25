@@ -172,6 +172,54 @@ class RunConfig:
 
 
 @dataclass
+class CombineConfig:
+    """Optional step after tokenising: merge the ``.bin/.idx`` shards (`MegatronShardMerger`).
+
+    Attributes:
+        enabled: run the combiner.
+        output: root of the merged shards (default ``<idxbin>_combined``).
+        data_config: combiner YAML (default: one category per bucket folder of ``output.idxbin``).
+        name: category name used for the generated config (default: the ``output.idxbin`` folder name).
+        target_size: max ``.bin`` per merged shard (``None`` = one shard per category).
+        overwrite: replace existing merged shards.
+        workers: merge tasks at the same time (-1 = all).
+    """
+
+    enabled: bool = False
+    output: str | None = None
+    data_config: str | None = None
+    name: str | None = None
+    target_size: str | int | None = None
+    overwrite: bool = False
+    workers: int = -1
+
+
+@dataclass
+class ValidateConfig:
+    """Step after tokenising (and combining): check every document (`MegatronShardValidator`) and the totals.
+
+    Attributes:
+        enabled: run the validator and the final checks.
+        output: report folder (default ``<validated shards>/_validation``).
+        decode_rate: fraction of documents decoded with the tokenizer as an extra check.
+        num_decode_samples: random documents per task whose decoded text goes into the report.
+        chunk_size: documents per chunk.
+        max_docs_per_shard: only check the first N documents of each shard (smoke tests).
+        tasks: datatrove tasks (default: number of chunks, at most 64).
+        workers: tasks at the same time (-1 = all).
+    """
+
+    enabled: bool = True
+    output: str | None = None
+    decode_rate: float = 0.0
+    num_decode_samples: int = 0
+    chunk_size: int = 500_000
+    max_docs_per_shard: int | None = None
+    tasks: int | None = None
+    workers: int = -1
+
+
+@dataclass
 class MegatronTokenizeConfig:
     """Full config for a `MegatronTokenizer` run (see the module docstring for the YAML layout)."""
 
@@ -181,6 +229,8 @@ class MegatronTokenizeConfig:
     sharding: ShardingConfig = field(default_factory=ShardingConfig)
     filter: FilterConfig = field(default_factory=FilterConfig)
     run: RunConfig = field(default_factory=RunConfig)
+    combine: CombineConfig = field(default_factory=CombineConfig)
+    validate: ValidateConfig = field(default_factory=ValidateConfig)
 
 
 class ConfigError(ValueError):
@@ -199,6 +249,8 @@ def _type_ok(value: Any, hint: Any) -> bool:
         return isinstance(value, bool)
     if hint is str:
         return isinstance(value, str)
+    if hint is float:
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
     return isinstance(value, hint)
 
 
@@ -286,6 +338,25 @@ def validate_config(config: MegatronTokenizeConfig, check_paths: bool = True) ->
         raise ConfigError(f"run.spm_threads must be -1 or >= 1, got {run.spm_threads}")
     if config.input.limit != -1 and config.input.limit < 1:
         raise ConfigError(f"input.limit must be -1 or >= 1, got {config.input.limit}")
+    comb, val = config.combine, config.validate
+    try:
+        parse_size(comb.target_size)
+    except ValueError as e:
+        raise ConfigError(f"combine.target_size: {e}") from e
+    if comb.workers != -1 and comb.workers < 1:
+        raise ConfigError(f"combine.workers must be -1 or >= 1, got {comb.workers}")
+    if not 0.0 <= val.decode_rate <= 1.0:
+        raise ConfigError(f"validate.decode_rate must be between 0 and 1, got {val.decode_rate}")
+    if val.num_decode_samples < 0 or val.chunk_size < 1:
+        raise ConfigError("validate.num_decode_samples must be >= 0 and validate.chunk_size >= 1")
+    if val.max_docs_per_shard is not None and val.max_docs_per_shard < 1:
+        raise ConfigError("validate.max_docs_per_shard must be >= 1")
+    if val.tasks is not None and val.tasks < 1:
+        raise ConfigError(f"validate.tasks must be >= 1, got {val.tasks}")
+    if val.workers != -1 and val.workers < 1:
+        raise ConfigError(f"validate.workers must be -1 or >= 1, got {val.workers}")
+    if check_paths and comb.enabled and comb.data_config and not os.path.isfile(comb.data_config):
+        raise ConfigError(f"combine.data_config {comb.data_config} does not exist")
     if check_paths:
         if _is_local_path(config.input.path) and not os.path.isdir(config.input.path):
             raise ConfigError(f"input.path {config.input.path} is not a folder")
@@ -412,11 +483,137 @@ def build_executor(config: MegatronTokenizeConfig, node_rank: int = 0, node_coun
     )
 
 
+def combined_root(config: MegatronTokenizeConfig) -> str:
+    """Where the merged shards of this config go."""
+    return config.combine.output or config.output.idxbin.rstrip("/") + "_combined"
+
+
+def run_combine(config: MegatronTokenizeConfig) -> dict:
+    """Merge the tokenised shards (combine section); returns the combine result totals.
+
+    Raises:
+        RuntimeError: if a merge task failed.
+    """
+    from datatrove.pipeline.tokens.megatron_combine import (
+        MegatronShardMerger,
+        combine_results,
+        config_from_idxbin,
+        run_step_on_node,
+    )
+
+    comb = config.combine
+    root = combined_root(config)
+    data_config = comb.data_config or config_from_idxbin(config.output.idxbin, comb.name)
+    step = MegatronShardMerger(data_config, root, comb.target_size, overwrite=comb.overwrite)
+    if step.tasks and run_step_on_node(
+        step, len(step.tasks), comb.workers, None, root, 0, 1, "combine", comb.overwrite
+    ):
+        raise RuntimeError(f"combine failed, see {root}/_datatrove_logs_combine")
+    return combine_results(root)
+
+
+def run_validate(config: MegatronTokenizeConfig, data_root: str) -> dict:
+    """Validate every document under ``data_root`` (validate section); returns the merged report."""
+    import glob
+
+    from datatrove.pipeline.tokens.megatron_combine import run_step_on_node
+    from datatrove.pipeline.tokens.megatron_validate import MegatronShardValidator, merge_validation_reports
+
+    val, tok = config.validate, config.tokenizer
+    output = val.output or os.path.join(data_root, "_validation")
+    step = MegatronShardValidator(
+        data_root,
+        output,
+        tok.vocab_size or 1 << 31,
+        tok.bos_id,
+        tok.eos_id,
+        tok.path if (val.decode_rate > 0 or val.num_decode_samples) else None,
+        val.decode_rate,
+        val.num_decode_samples,
+        chunk_size=val.chunk_size,
+        max_docs_per_shard=val.max_docs_per_shard,
+    )
+    tasks = val.tasks or max(1, min(len(step.chunks), 64))
+    run_step_on_node(step, tasks, val.workers, os.path.join(output, "_datatrove_logs"), output, 0, 1, "validate", True)
+    reports = sorted(glob.glob(os.path.join(output, "reports", "*.json")))
+    return merge_validation_reports(reports, os.path.join(output, "validation_failures.json"))
+
+
+def pipeline_checks(config: MegatronTokenizeConfig, verify: dict, combined: dict | None, validation: dict) -> dict:
+    """Final checks of a run (as ``run_idxbin_pipeline.slurm``): the tokenised output verifies, the validated shards
+    hold exactly the tokenised documents and tokens (and the merged ``.bin`` bytes equal the tokenised ones), and no
+    document failed or misses BOS/EOS."""
+    totals = verify["totals"]
+    bin_bytes = sum(
+        os.path.getsize(os.path.join(config.output.idxbin, prefix + ".bin"))
+        for prefix in _manifest_shards(config.output.idxbin)
+    )
+    checks: dict[str, dict] = {"tokenised_output_verifies": {"ok": verify["passed"]}}
+    if combined is not None:
+        checks["bin_bytes"] = {"tokenised": bin_bytes, "combined": combined["bin_bytes"]}
+        checks["combine_errors"] = {"errors": len(combined["errors"])}
+    checks["documents"] = {"tokenised": totals["documents_written"], "validated": validation["total_checked"]}
+    checks["tokens"] = {"tokenised": totals["tokens_written"], "validated": validation["total_tokens_checked"]}
+    for name, c in checks.items():
+        if "ok" not in c:
+            values = list(c.values())
+            c["ok"] = values[0] == 0 if name == "combine_errors" else values[0] == values[1]
+    for key in ("total_failed", "total_missing_bos_at_start", "total_missing_eos_at_end"):
+        checks[key] = {"validated": validation.get(key), "ok": validation.get(key) == 0}
+    checks["validation_complete"] = {"ok": bool(validation.get("complete"))}
+    return {"checks": checks, "passed": all(c["ok"] for c in checks.values())}
+
+
+def _manifest_shards(idxbin: str) -> list[str]:
+    import glob
+    import json
+
+    shards = []
+    for path in sorted(glob.glob(os.path.join(idxbin, "manifests", "*.json"))):
+        with open(path) as f:
+            for entry in json.load(f)["buckets"].values():
+                shards += entry["shards"]
+    return shards
+
+
+def run_finish(config: MegatronTokenizeConfig) -> int:
+    """After tokenising (all nodes done): verify, combine (if enabled), validate (if enabled) and write
+    ``<idxbin>/pipeline_summary.json``; returns 0 when every check passed."""
+    import json
+
+    from datatrove.pipeline.tokens.megatron_verify import verify_megatron_output
+
+    verify = verify_megatron_output(config.output.idxbin, config.output.parquet, config.input.path, config.input.glob)
+    summary: dict[str, Any] = {"verify": {k: verify[k] for k in ("passed", "totals", "buckets")}, "combine": None}
+    combined = run_combine(config) if config.combine.enabled else None
+    summary["combine"] = combined
+    if config.validate.enabled:
+        data_root = combined_root(config) if combined is not None else config.output.idxbin
+        validation = run_validate(config, data_root)
+        summary["validation"] = {k: v for k, v in validation.items() if k not in ("failures", "decode_samples")}
+        summary |= pipeline_checks(config, verify, combined, validation)
+    else:
+        summary["passed"] = verify["passed"] and not (combined and combined["errors"])
+    path = os.path.join(config.output.idxbin, "pipeline_summary.json")
+    with open(path, "w") as f:
+        json.dump(summary, f, indent=2, default=str)
+    for name, check in summary.get("checks", {}).items():
+        values = {k: v for k, v in check.items() if k != "ok"}
+        sys.stdout.write(f"  {name:28s} {'OK' if check['ok'] else 'FAIL'}  {json.dumps(values)}\n")
+    sys.stdout.write(f"summary: {path}\nRESULT: {'PASS' if summary['passed'] else 'FAIL'}\n")
+    return 0 if summary["passed"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Command line entry point: load the config, check the tokenizer, run this node's tasks."""
+    """Command line entry point.
+
+    Stages: ``tokenize`` (this node's tasks), ``finish`` (verify + combine + validate + checks, once, after every
+    node finished tokenising) and ``all`` (both; single node). Exit code 0 = OK, 1 = a check failed, 2 = bad config.
+    """
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", required=True, help="YAML config")
     parser.add_argument("--set", dest="overrides", action="append", default=[], help="override, e.g. run.tasks=64")
+    parser.add_argument("--stage", choices=("all", "tokenize", "finish"), default="all")
     parser.add_argument("--node-rank", type=int, default=int(os.environ.get("SLURM_PROCID", 0)))
     parser.add_argument("--node-count", type=int, default=int(os.environ.get("SLURM_NTASKS", 1)))
     parser.add_argument("--check", action="store_true", help="only validate the config and load the tokenizer")
@@ -430,11 +627,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.check:
         sys.stdout.write("config OK\n")
         return 0
-    executor = build_executor(config, args.node_rank, args.node_count)
-    if executor is None:
-        sys.stdout.write(f"node {args.node_rank}: no tasks to run\n")
-        return 0
-    executor.run()
+    if args.stage == "all" and args.node_count > 1:
+        sys.stderr.write(
+            "--stage all runs on one node; use --stage tokenize on every node, then --stage finish once\n"
+        )
+        return 2
+    if args.stage in ("all", "tokenize"):
+        executor = build_executor(config, args.node_rank, args.node_count)
+        if executor is None:
+            sys.stdout.write(f"node {args.node_rank}: no tasks to run\n")
+        else:
+            executor.run()
+    if args.stage in ("all", "finish"):
+        return run_finish(config)
     return 0
 
 

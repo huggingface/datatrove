@@ -1,0 +1,699 @@
+"""Combine Megatron ``.bin/.idx`` shards into fewer, larger ones, driven by the combiner YAML config.
+
+Port of ``final/combiner/combine_idxbin_from_config.py`` (+ ``utils/merge_datasets.py``) to datatrove: same
+config format, same discovery, ordering, grouping and output names, and byte-identical merged files (the merge is
+Megatron-Core's ``IndexedDatasetBuilder.add_index`` + ``finalize``, done natively and streamed). No Megatron code,
+no subprocess and no symlink staging.
+
+Config (each leaf ``name`` / ``topic`` / ``quality`` with ``paths`` becomes one output category)::
+
+    data:
+      sources:
+      - name: yt_subs
+        quality:
+        - name: high
+          paths: [/data/idxbin/yt_subs/high/*]
+        - name: low
+          paths: [/data/idxbin/yt_subs/low/*]
+
+Output per category: ``<output_root>/<name>/<topic>/<quality>/merged_<category>_NNNNNN.{bin,idx}`` plus
+``.uuids.jsonl`` (from the inputs' ``.uuids.txt``), ``.metadata.jsonl`` and ``.manifest.json``; and
+``<output_root>/combine_plan.json``. Without ``target_size`` each category becomes one shard; with it, whole input
+shards are packed in order until the next one would go over the limit (inputs are never split). A group with a
+single input is copied.
+
+Command line::
+
+    python -m datatrove.pipeline.tokens.megatron_combine --data-config combine.yaml --output-root OUT \
+        [--target-size 16GB] [--dry-run] [--overwrite] [--tasks N --workers W] [--node-rank R --node-count C]
+
+Local filesystems only (like the original).
+"""
+
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import struct
+import sys
+import time
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from datatrove.data import DocumentsPipeline
+from datatrove.pipeline.base import PipelineStep
+from datatrove.pipeline.tokens.megatron_tokenizer import _INDEX_HEADER, parse_size
+from datatrove.utils.logging import logger
+
+
+# Megatron-Core DType codes -> item size in bytes
+_DTYPE_SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 8, 7: 4, 8: 2}
+_COPY_BLOCK = 64 * 1024 * 1024
+
+
+def safe_name(value: str) -> str:
+    """Category name as the combiner writes it: runs of other characters become ``_``, then ``._-`` are stripped."""
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("._-")
+    return safe or "dataset"
+
+
+def iter_config_leaves(config: dict) -> Iterable[tuple[tuple[str, ...], list[str]]]:
+    """Yield ``(category parts, path globs)`` for every leaf with ``paths`` in a combiner config.
+
+    Args:
+        config: the parsed YAML (``data.sources`` or ``sources`` at the top).
+
+    Raises:
+        ValueError: if the config shape is wrong.
+    """
+    roots = config.get("data", {}).get("sources", config.get("sources", []))
+    if not isinstance(roots, list):
+        raise ValueError("Expected data.sources to be a list")
+
+    def walk(node: Any, source: str | None, topic: str | None, quality: str | None, role: str):
+        if not isinstance(node, dict):
+            return
+        name = node.get("name")
+        safe = safe_name(str(name)) if name is not None else None
+        if role == "source" and safe is not None:
+            source = safe
+        elif role == "quality" and safe is not None:
+            quality = safe
+        elif safe is not None:
+            topic = safe
+        current = tuple(part for part in (source, topic, quality) if part)
+        if not current:
+            raise ValueError("A paths leaf must be under a named source, topic, or quality")
+        paths = node.get("paths")
+        if paths is not None:
+            if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+                raise ValueError(f"Expected paths for {'/'.join(current)} to be a list of strings")
+            yield current, paths
+        for key, child_role in (
+            ("topics", "topic"),
+            ("quality", "quality"),
+            ("sources", "source"),
+            ("children", "topic"),
+        ):
+            children = node.get(key, [])
+            if children is None:
+                continue
+            if not isinstance(children, list):
+                raise ValueError(f"Expected {key} for {'/'.join(current)} to be a list")
+            for child in children:
+                yield from walk(child, source, topic, quality, child_role)
+
+    for root in roots:
+        yield from walk(root, None, None, None, "source")
+
+
+def bin_pattern_from_pattern(pattern: str) -> str:
+    """Turn a config path (glob, folder, prefix, ``.bin`` or ``.idx``) into a glob that matches ``.bin`` files."""
+    expanded = os.path.expanduser(pattern)
+    if Path(expanded).is_dir():
+        return str(Path(expanded) / "*.bin")
+    if expanded.endswith(".idx"):
+        return expanded[:-4] + ".bin"
+    if expanded.endswith(".bin"):
+        return expanded
+    if expanded.endswith("*"):
+        return expanded + ".bin"
+    if Path(expanded + ".bin").is_file():
+        return expanded + ".bin"
+    return expanded
+
+
+@dataclass(frozen=True)
+class SourceShard:
+    """One input ``.bin/.idx`` pair."""
+
+    category: tuple[str, ...]
+    prefix: str
+    bin_path: str
+    idx_path: str
+    bin_bytes: int
+    idx_bytes: int
+    uuid_path: str | None
+    jsonl_paths: tuple[str, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True)
+class MergeTask:
+    """One output shard: which inputs go into it."""
+
+    task_id: int
+    category: tuple[str, ...]
+    output_prefix: str
+    source_prefixes: tuple[SourceShard, ...]
+    total_bin_bytes: int
+    total_idx_bytes: int
+
+
+def _source_shard(category: tuple[str, ...], prefix: Path) -> SourceShard | None:
+    bin_path, idx_path = Path(f"{prefix}.bin"), Path(f"{prefix}.idx")
+    if not bin_path.is_file() or not idx_path.is_file():
+        logger.warning(f"skipping incomplete prefix {prefix}: expected .bin and .idx")
+        return None
+    uuid_path = Path(f"{prefix}.uuids.txt")
+    jsonl = tuple(
+        sorted(str(p) for p in prefix.parent.glob("*.jsonl") if p.is_file() and p.name.startswith(prefix.name))
+    )
+    return SourceShard(
+        category=category,
+        prefix=str(prefix),
+        bin_path=str(bin_path),
+        idx_path=str(idx_path),
+        bin_bytes=bin_path.stat().st_size,
+        idx_bytes=idx_path.stat().st_size,
+        uuid_path=str(uuid_path) if uuid_path.is_file() else None,
+        jsonl_paths=jsonl,
+    )
+
+
+def discover_sources(config: dict) -> dict[tuple[str, ...], list[SourceShard]]:
+    """Find the complete ``.bin/.idx`` pairs of every category, de-duplicated and sorted by path.
+
+    Args:
+        config: the parsed combiner YAML.
+    """
+    category_sources: dict[tuple[str, ...], dict[str, SourceShard]] = {}
+    for category, patterns in iter_config_leaves(config):
+        prefixes: dict[str, Path] = {}
+        for pattern in patterns:
+            for match in glob.iglob(bin_pattern_from_pattern(pattern), recursive=True):
+                path = Path(match)
+                if path.is_file():
+                    prefixes[str(path.with_suffix(""))] = path.with_suffix("")
+        found = category_sources.setdefault(category, {})
+        for key in sorted(prefixes):
+            source = _source_shard(category, prefixes[key])
+            if source is not None:
+                found[source.prefix] = source
+        logger.info(f"[discover] {'/'.join(category)}: {len(found)} shard(s)")
+    return {cat: [found[k] for k in sorted(found)] for cat, found in category_sources.items() if found}
+
+
+def group_sources(sources: list[SourceShard], target_bytes: int | None) -> list[list[SourceShard]]:
+    """Group sources in order: one group without a target, otherwise start a new group when the next source would
+    push the group's ``.bin`` bytes past ``target_bytes``."""
+    if not sources:
+        return []
+    if not target_bytes:
+        return [sources]
+    groups: list[list[SourceShard]] = []
+    current: list[SourceShard] = []
+    current_bytes = 0
+    for source in sources:
+        if current and current_bytes + source.bin_bytes > target_bytes:
+            groups.append(current)
+            current, current_bytes = [], 0
+        current.append(source)
+        current_bytes += source.bin_bytes
+    if current:
+        groups.append(current)
+    return groups
+
+
+def plan_combine(
+    config: dict, output_root: str, target_size: str | int | None = None, output_basename: str = "merged"
+) -> list[MergeTask]:
+    """Build the merge tasks for a combiner config (deterministic: same config and files give the same plan).
+
+    Args:
+        config: the parsed combiner YAML.
+        output_root: root folder of the merged shards.
+        target_size: max ``.bin`` size per merged shard (``None`` = one shard per category).
+        output_basename: basename of the merged shards.
+    """
+    target_bytes = parse_size(target_size)
+    tasks: list[MergeTask] = []
+    category_sources = discover_sources(config)
+    for category in sorted(category_sources):
+        label = "_".join(category)
+        for group_index, group in enumerate(group_sources(category_sources[category], target_bytes)):
+            output_prefix = Path(output_root).joinpath(*category) / f"{output_basename}_{label}_{group_index:06d}"
+            tasks.append(
+                MergeTask(
+                    task_id=len(tasks),
+                    category=category,
+                    output_prefix=str(output_prefix),
+                    source_prefixes=tuple(group),
+                    total_bin_bytes=sum(s.bin_bytes for s in group),
+                    total_idx_bytes=sum(s.idx_bytes for s in group),
+                )
+            )
+    return tasks
+
+
+def _read_idx_arrays(idx_path: str, multimodal: bool) -> tuple[int, np.ndarray, np.ndarray, np.ndarray | None]:
+    with open(idx_path, "rb") as f:
+        raw = f.read()
+    if raw[:9] != _INDEX_HEADER or struct.unpack("<Q", raw[9:17])[0] != 1:
+        raise ValueError(f"bad .idx header or version: {idx_path}")
+    code = raw[17]
+    n_seq, n_doc = struct.unpack("<QQ", raw[18:34])
+    offset = 34
+    lengths = np.frombuffer(raw, np.int32, n_seq, offset)
+    offset += lengths.nbytes + n_seq * 8  # skip the pointers: they are recomputed
+    doc_indices = np.frombuffer(raw, np.int64, n_doc, offset)
+    offset += doc_indices.nbytes
+    modes = np.frombuffer(raw, np.int8, n_seq, offset) if multimodal else None
+    return code, lengths, doc_indices, modes
+
+
+def merge_indexed_shards(prefixes: list[str], output_prefix: str, multimodal: bool = False) -> None:
+    """Merge ``.bin/.idx`` shards into one, in the given order.
+
+    Gives the same bytes as Megatron-Core's ``IndexedDatasetBuilder`` (``add_index`` for each input, then
+    ``finalize``): ``.bin`` files are concatenated; the ``.idx`` holds all sequence lengths, pointers recomputed from
+    them, and the document indices shifted by the sequences before them. Streams one input at a time.
+
+    Args:
+        prefixes: input shard paths without extension.
+        output_prefix: output path without extension.
+        multimodal: the inputs carry per-sequence modes.
+
+    Raises:
+        ValueError: if the inputs have different token dtypes or a bad ``.idx``.
+    """
+    if not prefixes:
+        raise ValueError("nothing to merge")
+    os.makedirs(os.path.dirname(output_prefix) or ".", exist_ok=True)
+    meta = []
+    for prefix in prefixes:
+        code, lengths, doc_indices, _ = _read_idx_arrays(f"{prefix}.idx", multimodal)
+        meta.append((code, len(lengths), len(doc_indices)))
+    codes = {m[0] for m in meta}
+    if len(codes) != 1:
+        raise ValueError(f"cannot merge shards with different dtypes {sorted(codes)}")
+    code = codes.pop()
+    itemsize = _DTYPE_SIZES[code]
+    with open(f"{output_prefix}.bin", "wb") as out:
+        for prefix in prefixes:
+            with open(f"{prefix}.bin", "rb") as f:
+                shutil.copyfileobj(f, out, _COPY_BLOCK)
+    total_seq = sum(m[1] for m in meta)
+    total_doc = 1 + sum(m[2] - 1 for m in meta)
+    with open(f"{output_prefix}.idx", "wb") as out:
+        out.write(_INDEX_HEADER)
+        out.write(struct.pack("<Q", 1))
+        out.write(struct.pack("<B", code))
+        out.write(struct.pack("<Q", total_seq))
+        out.write(struct.pack("<Q", total_doc))
+        for prefix in prefixes:  # sequence lengths
+            out.write(_read_idx_arrays(f"{prefix}.idx", False)[1].tobytes(order="C"))
+        pointer = 0
+        for prefix in prefixes:  # pointers, recomputed over all sequences
+            lengths = _read_idx_arrays(f"{prefix}.idx", False)[1].astype(np.int64)
+            starts = np.concatenate(([0], np.cumsum(lengths)[:-1])) * itemsize + pointer
+            out.write(starts.astype(np.int64).tobytes(order="C"))
+            pointer += int(lengths.sum()) * itemsize
+        out.write(np.array([0], dtype=np.int64).tobytes())
+        offset = 0
+        for prefix in prefixes:  # document indices, shifted
+            _, lengths, doc_indices, _ = _read_idx_arrays(f"{prefix}.idx", False)
+            out.write((offset + doc_indices.astype(np.int64))[1:].tobytes(order="C"))
+            offset += len(lengths)
+        if multimodal:
+            for prefix in prefixes:
+                out.write(_read_idx_arrays(f"{prefix}.idx", True)[3].tobytes(order="C"))
+
+
+def _write_sidecars(task: MergeTask, status: str, elapsed: float) -> dict:
+    uuid_records = 0
+    with open(f"{task.output_prefix}.uuids.jsonl", "w", encoding="utf-8") as out:
+        for source_index, source in enumerate(task.source_prefixes):
+            if source.uuid_path is None:
+                continue
+            with open(source.uuid_path, encoding="utf-8") as inp:
+                for source_doc_index, line in enumerate(inp):
+                    record = {
+                        "doc_index": uuid_records,
+                        "source_index": source_index,
+                        "source_prefix": source.prefix,
+                        "source_doc_index": source_doc_index,
+                        "uuid": line.rstrip("\n"),
+                    }
+                    out.write(json.dumps(record, ensure_ascii=True) + "\n")
+                    uuid_records += 1
+    metadata_records = 0
+    with open(f"{task.output_prefix}.metadata.jsonl", "w", encoding="utf-8") as out:
+        for source_index, source in enumerate(task.source_prefixes):
+            record = {
+                "kind": "source_shard",
+                "source_index": source_index,
+                "source_prefix": source.prefix,
+                "source_bin_path": source.bin_path,
+                "source_idx_path": source.idx_path,
+                "source_bin_bytes": source.bin_bytes,
+                "source_idx_bytes": source.idx_bytes,
+                "source_uuid_path": source.uuid_path,
+                "source_jsonl_paths": list(source.jsonl_paths),
+            }
+            out.write(json.dumps(record, ensure_ascii=True) + "\n")
+            metadata_records += 1
+            for jsonl_path in source.jsonl_paths:
+                with open(jsonl_path, encoding="utf-8") as inp:
+                    for line_index, line in enumerate(inp):
+                        raw = line.rstrip("\n")
+                        try:
+                            payload, raw_payload = json.loads(raw), None
+                        except json.JSONDecodeError:
+                            payload, raw_payload = None, raw
+                        record = {
+                            "kind": "source_metadata",
+                            "source_index": source_index,
+                            "source_prefix": source.prefix,
+                            "source_metadata_file": jsonl_path,
+                            "source_metadata_line": line_index,
+                            "metadata": payload,
+                            "raw_metadata": raw_payload,
+                        }
+                        out.write(json.dumps(record, ensure_ascii=True) + "\n")
+                        metadata_records += 1
+        summary = {
+            "kind": "combined_summary",
+            "output_prefix": task.output_prefix,
+            "category": list(task.category),
+            "source_count": len(task.source_prefixes),
+            "source_bin_bytes": task.total_bin_bytes,
+            "source_idx_bytes": task.total_idx_bytes,
+            "uuid_records": uuid_records,
+        }
+        out.write(json.dumps(summary, ensure_ascii=True) + "\n")
+        metadata_records += 1
+    result = {
+        "task_id": task.task_id,
+        "category": list(task.category),
+        "output_prefix": task.output_prefix,
+        "source_count": len(task.source_prefixes),
+        "total_bin_bytes": task.total_bin_bytes,
+        "total_idx_bytes": task.total_idx_bytes,
+        "elapsed_sec": elapsed,
+        "status": status,
+        "error": None,
+    }
+    manifest = {
+        "task": asdict(task),
+        "result": result,
+        "uuid_records": uuid_records,
+        "metadata_records": metadata_records,
+        "output_bin_bytes": os.path.getsize(f"{task.output_prefix}.bin"),
+        "output_idx_bytes": os.path.getsize(f"{task.output_prefix}.idx"),
+    }
+    with open(f"{task.output_prefix}.manifest.json", "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2, sort_keys=True)
+        f.write("\n")
+    return result
+
+
+def run_merge_task(task: MergeTask, overwrite: bool = False, dry_run: bool = False, multimodal: bool = False) -> dict:
+    """Run one merge task; returns its result record (``status``: ok, copied_single_source, skipped_existing,
+    dry_run or error)."""
+    started = time.perf_counter()
+    base = {
+        "task_id": task.task_id,
+        "category": list(task.category),
+        "output_prefix": task.output_prefix,
+        "source_count": len(task.source_prefixes),
+        "total_bin_bytes": task.total_bin_bytes,
+        "total_idx_bytes": task.total_idx_bytes,
+        "error": None,
+    }
+    exists = os.path.exists(f"{task.output_prefix}.bin") or os.path.exists(f"{task.output_prefix}.idx")
+    if exists and not overwrite:
+        logger.info(f"[task skip] {task.task_id}: output exists: {task.output_prefix}")
+        return base | {"status": "skipped_existing", "elapsed_sec": time.perf_counter() - started}
+    if dry_run:
+        return base | {"status": "dry_run", "elapsed_sec": time.perf_counter() - started}
+    for suffix in (".bin", ".idx", ".uuids.jsonl", ".metadata.jsonl", ".manifest.json"):
+        if os.path.exists(task.output_prefix + suffix):
+            os.remove(task.output_prefix + suffix)
+    try:
+        os.makedirs(os.path.dirname(task.output_prefix), exist_ok=True)
+        if len(task.source_prefixes) == 1:
+            source = task.source_prefixes[0]
+            shutil.copy2(source.bin_path, f"{task.output_prefix}.bin")
+            shutil.copy2(source.idx_path, f"{task.output_prefix}.idx")
+            status = "copied_single_source"
+        else:
+            merge_indexed_shards([s.prefix for s in task.source_prefixes], task.output_prefix, multimodal)
+            status = "ok"
+        return _write_sidecars(task, status, time.perf_counter() - started)
+    except Exception as e:
+        logger.error(f"[task error] {task.task_id}: {e!r}")
+        return base | {"status": "error", "error": repr(e), "elapsed_sec": time.perf_counter() - started}
+
+
+def write_plan(path: str, tasks: list[MergeTask], data_config: str | None, target_size: str | int | None) -> None:
+    """Write ``combine_plan.json`` (same fields as the original combiner, minus the staging folder)."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    plan = {
+        "data_config": data_config,
+        "output_root": os.path.dirname(path),
+        "target_combined_size": target_size,
+        "target_combined_bytes": parse_size(target_size),
+        "one_shard_per_category": not parse_size(target_size),
+        "task_count": len(tasks),
+        "tasks": [asdict(task) for task in tasks],
+    }
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(plan, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+class MegatronShardMerger(PipelineStep):
+    """Datatrove step that runs the merge tasks of a combiner config; task ``i`` runs on rank ``i % world_size``.
+
+    The plan is built once when the step is created (on the machine that launches the run), so every rank gets the
+    same tasks. Use as many datatrove tasks as there are merge tasks (``len(step.tasks)``) for full parallelism.
+
+    Args:
+        data_config: the combiner config, as a dict or a YAML path.
+        output_root: root folder of the merged shards (``combine_plan.json`` and ``combine_results/`` go here).
+        target_size: max ``.bin`` size per merged shard (``None`` = one shard per category).
+        output_basename: basename of the merged shards.
+        overwrite: replace existing merged shards (otherwise they are skipped).
+        dry_run: only plan.
+        multimodal: the inputs carry per-sequence modes.
+    """
+
+    name = "🧩 Megatron shard merger"
+    type = "🔢 - TOKENIZER"
+
+    def __init__(
+        self,
+        data_config: dict | str,
+        output_root: str,
+        target_size: str | int | None = None,
+        output_basename: str = "merged",
+        overwrite: bool = False,
+        dry_run: bool = False,
+        multimodal: bool = False,
+    ):
+        super().__init__()
+        self.data_config_path = data_config if isinstance(data_config, str) else None
+        if isinstance(data_config, str):
+            import yaml
+
+            with open(data_config) as f:
+                data_config = yaml.safe_load(f)
+        if not isinstance(data_config, dict):
+            raise ValueError("data_config must be a mapping")
+        self.output_root = str(output_root)
+        self.target_size = target_size
+        self.overwrite = overwrite
+        self.dry_run = dry_run
+        self.multimodal = multimodal
+        self.tasks = plan_combine(data_config, self.output_root, target_size, output_basename)
+        write_plan(os.path.join(self.output_root, "combine_plan.json"), self.tasks, self.data_config_path, target_size)
+        logger.info(f"combine plan: {len(self.tasks)} merge task(s) -> {self.output_root}/combine_plan.json")
+
+    def run(self, data: DocumentsPipeline = None, rank: int = 0, world_size: int = 1) -> DocumentsPipeline:
+        """Run this rank's merge tasks and write ``combine_results/<rank>.json``.
+
+        Raises:
+            RuntimeError: if any of this rank's tasks failed.
+        """
+        results = []
+        for task in self.tasks[rank::world_size]:
+            with self.track_time(unit="task"):
+                result = run_merge_task(task, self.overwrite, self.dry_run, self.multimodal)
+            results.append(result)
+            self.stat_update(result["status"])
+            self.stat_update("input_bin_bytes", value=task.total_bin_bytes)
+        os.makedirs(os.path.join(self.output_root, "combine_results"), exist_ok=True)
+        with open(os.path.join(self.output_root, "combine_results", f"{rank:05d}.json"), "w") as f:
+            json.dump(results, f, indent=2, sort_keys=True)
+        errors = [r for r in results if r["status"] == "error"]
+        if errors:
+            raise RuntimeError(f"{len(errors)} merge task(s) failed: {[e['error'] for e in errors]}")
+
+
+def combine_results(output_root: str) -> dict:
+    """Totals over ``combine_results/*.json``: tasks per status, merged shards, ``.bin`` bytes."""
+    results = []
+    for path in sorted(glob.glob(os.path.join(output_root, "combine_results", "*.json"))):
+        with open(path) as f:
+            results += json.load(f)
+    shards = sorted(glob.glob(os.path.join(output_root, "**", "*.bin"), recursive=True))
+    statuses: dict[str, int] = {}
+    for r in results:
+        statuses[r["status"]] = statuses.get(r["status"], 0) + 1
+    return {
+        "output_root": output_root,
+        "tasks": len(results),
+        "statuses": statuses,
+        "merged_shards": len(shards),
+        "bin_bytes": sum(os.path.getsize(s) for s in shards),
+        "errors": [r for r in results if r["status"] == "error"],
+    }
+
+
+def config_from_idxbin(idxbin_root: str, name: str | None = None) -> dict:
+    """Combiner config with one category per folder of ``idxbin_root`` that holds ``.bin`` files (what
+    ``run_idxbin_pipeline.slurm`` generates): ``<name>/<bucket>`` for a ``<root>/<bucket>/`` layout.
+
+    Args:
+        idxbin_root: the tokenizer's output folder.
+        name: source name (default: the folder name of ``idxbin_root``).
+    """
+    root = os.path.abspath(idxbin_root)
+    name = name or os.path.basename(root)
+    leaves = []
+    for dirpath, _, files in os.walk(root):
+        if any(f.endswith(".bin") for f in files):
+            rel = os.path.relpath(dirpath, root)
+            parts = [name] if rel == "." else rel.split(os.sep)
+            if len(parts) == 1 and rel != ".":
+                parts = [name, parts[0]]
+            leaves.append((parts, dirpath))
+    tree: dict[str, dict[str | None, list[tuple[str | None, str]]]] = {}
+    for parts, folder in sorted(leaves):
+        source, quality = parts[0], parts[-1] if len(parts) > 1 else None
+        topic = "_".join(parts[1:-1]) if len(parts) > 2 else None
+        tree.setdefault(source, {}).setdefault(topic, []).append((quality, folder))
+
+    def node(quals: list[tuple[str | None, str]]) -> dict:
+        out: dict[str, Any] = {}
+        plain = [folder + "/*" for quality, folder in quals if quality is None]
+        if plain:
+            out["paths"] = plain
+        named = [{"name": quality, "paths": [folder + "/*"]} for quality, folder in quals if quality is not None]
+        if named:
+            out["quality"] = named
+        return out
+
+    sources = []
+    for source, topics in tree.items():
+        entry = {"name": source} | (node(topics[None]) if None in topics else {})
+        named_topics = [{"name": t} | node(q) for t, q in topics.items() if t is not None]
+        if named_topics:
+            entry["topics"] = named_topics
+        sources.append(entry)
+    return {"data": {"sources": sources}}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Command line entry point; exit code 0 when every merge task succeeded."""
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--data-config", required=True, help="combiner YAML (data.sources ... paths)")
+    parser.add_argument("--output-root", required=True)
+    parser.add_argument("--target-size", default=None, help="max .bin per merged shard, e.g. 16GB (default: one)")
+    parser.add_argument("--output-basename", default="merged")
+    parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--dry-run", action="store_true", help="write combine_plan.json only")
+    parser.add_argument("--multimodal", action="store_true")
+    parser.add_argument("--tasks", type=int, default=None, help="datatrove tasks (default: number of merge tasks)")
+    parser.add_argument("--workers", type=int, default=-1)
+    parser.add_argument("--logging-dir", default=None, help="default: <output-root>/_datatrove_logs")
+    parser.add_argument("--node-rank", type=int, default=int(os.environ.get("SLURM_PROCID", 0)))
+    parser.add_argument("--node-count", type=int, default=int(os.environ.get("SLURM_NTASKS", 1)))
+    args = parser.parse_args(argv)
+    try:
+        step = MegatronShardMerger(
+            args.data_config,
+            args.output_root,
+            args.target_size,
+            args.output_basename,
+            args.overwrite,
+            args.dry_run,
+            args.multimodal,
+        )
+    except (ValueError, OSError) as e:
+        sys.stderr.write(f"config error: {e}\n")
+        return 2
+    for task in step.tasks:
+        sys.stdout.write(
+            f"  task {task.task_id}: {'/'.join(task.category)} <- {len(task.source_prefixes)} shard(s), "
+            f"{task.total_bin_bytes:,} bytes -> {task.output_prefix}\n"
+        )
+    if args.dry_run or not step.tasks:
+        sys.stdout.write(f"plan: {len(step.tasks)} task(s), {args.output_root}/combine_plan.json\n")
+        return 0
+    return run_step_on_node(
+        step,
+        args.tasks or len(step.tasks),
+        args.workers,
+        args.logging_dir,
+        args.output_root,
+        args.node_rank,
+        args.node_count,
+        "combine",
+        fresh=args.overwrite,  # otherwise datatrove skips the tasks it already completed
+    )
+
+
+def run_step_on_node(
+    step: PipelineStep,
+    tasks: int,
+    workers: int,
+    logging_dir: str | None,
+    output_root: str,
+    node_rank: int,
+    node_count: int,
+    label: str,
+    fresh: bool = False,
+) -> int:
+    """Run ``step`` with a `LocalPipelineExecutor` for this node's share of ``tasks``; returns an exit code.
+
+    With ``fresh``, this node's datatrove logs (and completion markers) are removed first, so every task runs again.
+    """
+    from datatrove.executor import LocalPipelineExecutor
+    from datatrove.pipeline.tokens.megatron_config import node_task_range
+
+    offset, local_tasks = node_task_range(tasks, node_rank, node_count)
+    if local_tasks == 0:
+        sys.stdout.write(f"node {node_rank}: no {label} tasks\n")
+        return 0
+    logs = logging_dir or os.path.join(output_root, f"_datatrove_logs_{label}")
+    if node_count > 1:
+        logs = os.path.join(logs, f"node_{node_rank:03d}")
+    if fresh:
+        shutil.rmtree(logs, ignore_errors=True)
+    executor = LocalPipelineExecutor(
+        pipeline=[step],
+        tasks=tasks,
+        workers=workers,
+        logging_dir=logs,
+        local_tasks=local_tasks,
+        local_rank_offset=offset,
+    )
+    try:
+        executor.run()
+    except Exception as e:  # executor raises when a task failed
+        sys.stderr.write(f"{label} failed: {e}\n")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

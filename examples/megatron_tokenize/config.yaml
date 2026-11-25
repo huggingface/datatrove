@@ -1,5 +1,7 @@
-# MegatronTokenizer: text parquet (uuid, text, quality_label) -> Megatron .bin/.idx + tokenized parquet
+# MegatronTokenizer: text parquet (uuid, text, quality_label) -> Megatron .bin/.idx + tokenized parquet,
+# then (optional) merge the shards and validate every document.
 #   python -m datatrove.pipeline.tokens.megatron_config --config config.yaml [--set run.tasks=64 ...]
+# Multi-node: --stage tokenize on every node, then --stage finish once (see run.slurm).
 # Only input.path, output.idxbin and tokenizer.path are required; everything else shows its default.
 input:
   path: /data/text/my_topic            # folder with the text parquet files
@@ -34,3 +36,20 @@ run:
   workers: -1                          # tasks at the same time per node (-1 = all)
   spm_threads: -1                      # sentencepiece threads per worker
   batch_size: 1000
+combine:                               # optional: merge the shards (same result as final/combiner)
+  enabled: false
+  output: null                         # default: <output.idxbin>_combined
+  data_config: null                    # combiner YAML; default: one category per bucket folder of output.idxbin
+  name: null                           # category name of the generated config (default: idxbin folder name)
+  target_size: null                    # max .bin per merged shard, e.g. 16GB; null = one shard per category
+  overwrite: false
+  workers: -1
+validate:                              # check every document of the final shards, then the totals
+  enabled: true
+  output: null                         # default: <validated shards>/_validation
+  decode_rate: 0.0                     # fraction of documents decoded as an extra check (needs the tokenizer)
+  num_decode_samples: 0                # decoded documents per task written into the report
+  chunk_size: 500000
+  max_docs_per_shard: null             # smoke tests: only the first N documents per shard
+  tasks: null                          # default: number of chunks, at most 64
+  workers: -1
