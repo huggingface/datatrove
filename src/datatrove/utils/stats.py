@@ -232,7 +232,7 @@ class MetricStats:
         self.min = min(self.min, x)
         self.max = max(self.max, x)
 
-        # https://en.wikipedia.org/wiki/Algorithms_.for_calculating_variance#Welford%27s_online_algorithm
+        # https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Welford%27s_online_algorithm
         delta = x - self.mean
         self.mean += delta / self.n
         if self.n > 1:
