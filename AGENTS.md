@@ -2,7 +2,7 @@
 
 DataTrove is a library to process, filter, and deduplicate text data at very large scale. It provides prebuilt pipeline blocks with a framework to add custom functionality. Pipelines are platform-agnostic, running locally, on Slurm, or on Ray clusters.
 
-See [README.md](README.md) for detailed documentation on terminology, pipeline blocks, executors, and usage examples.
+See [README.md](README.md) for usage documentation and [DESIGN.md](DESIGN.md) for what belongs in core vs. user code.
 
 ## Before opening an issue or pull request
 
@@ -95,7 +95,7 @@ make test                     # run tests
 
 ## Development Guidelines
 
-**Adding a new pipeline block:**
+**Adding a new pipeline block** *(for user code, or inside this repo only after maintainer approval on an issue — see [DESIGN.md](DESIGN.md))*:
 1. Inherit from the appropriate base class (see `pipeline/base.py` and subclass bases in each subdirectory)
 2. Implement the required method (`run`, `filter`, `extract`, `format`, `extract_stats`)
 3. Add optional dependency checks via `_requires_dependencies`
