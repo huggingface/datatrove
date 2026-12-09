@@ -845,3 +845,70 @@ class TestParquetWriterBytes(unittest.TestCase):
         with mock.patch("datatrove.pipeline.tokens.megatron_tokenizer._MAX_LIST_OFFSET", 100):
             new, old = self.write_both(rows, 1000, 1000)
         self.assertEqual(new, old)
+
+
+class TestCompactIndexWriter(unittest.TestCase):
+    """MegatronTokenizedFile keeps its index in arrays: the .bin/.idx bytes must be exactly the Megatron format."""
+
+    @staticmethod
+    def expected(docs: list[list[int]], token_size: int) -> tuple[bytes, bytes]:
+        dtype = np.int32 if token_size == 4 else np.uint16
+        binary = b"".join(np.array(d, dtype=dtype).tobytes() for d in docs)
+        lengths = [len(d) for d in docs]
+        pointers, pointer = [], 0
+        for n in lengths:
+            pointers.append(pointer)
+            pointer += n * token_size
+        idx = b"MMIDIDX\x00\x00" + struct.pack("<Q", 1) + struct.pack("<B", 4 if token_size == 4 else 8)
+        idx += struct.pack("<Q", len(lengths)) + struct.pack("<Q", len(lengths) + 1)
+        idx += np.array(lengths, np.int32).tobytes() + np.array(pointers, np.int64).tobytes()
+        idx += np.arange(len(lengths) + 1, dtype=np.int64).tobytes()
+        return binary, idx
+
+    def test_bytes(self):
+        from datatrove.pipeline.tokens.megatron_tokenizer import MegatronTokenizedFile
+
+        rng = np.random.default_rng(7)
+        for token_size, vocab in ((2, 60000), (4, 256000)):
+            for n_docs in (0, 1, 5000):
+                with self.subTest(token_size=token_size, n_docs=n_docs):
+                    tmp = tempfile.mkdtemp()
+                    self.addCleanup(shutil.rmtree, tmp)
+                    docs = [rng.integers(0, vocab, rng.integers(1, 50)).tolist() for _ in range(n_docs)]
+                    f = MegatronTokenizedFile(tmp, "x", token_size=token_size)
+                    for d in docs:
+                        f.write(d if n_docs % 2 else np.array(d))  # lists and arrays
+                    self.assertEqual(len(f), sum(map(len, docs)))
+                    f.close()
+                    binary, idx = self.expected(docs, token_size)
+                    with open(os.path.join(tmp, "x.bin"), "rb") as fb, open(os.path.join(tmp, "x.idx"), "rb") as fi:
+                        self.assertEqual(fb.read(), binary)
+                        self.assertEqual(fi.read(), idx)
+
+
+@require_tokenizers
+class TestHuggingFaceReleasedReference(_TmpDirTest):
+    """keep_reference=False frees the original tokenizer: same encodings, vocab size and BOS/EOS ids."""
+
+    def test_same_results(self):
+        from datatrove.pipeline.tokens.megatron_tokenizer import _HuggingFaceBackend
+
+        full = _HuggingFaceBackend(self.hf_tokenizer)
+        lean = _HuggingFaceBackend(self.hf_tokenizer, keep_reference=False, lookup_tokens=("<BOS>", "<EOS>"))
+        texts = [t for _, t, _ in TEXTS] + [SPECIAL_TEXT]
+        self.assertEqual(lean.encode_batch(texts), full.encode_batch(texts))
+        self.assertEqual(lean.vocab_size, full.vocab_size)
+        self.assertEqual((lean.token_id("<BOS>"), lean.token_id("<EOS>")), (1, 2))
+        self.assertIsNone(lean.reference)
+        with self.assertRaises(KeyError):
+            lean.token_id("<user>")
+
+    @require_pyarrow
+    def test_tokenizer_step_uses_the_lean_backend(self):
+        step = MegatronTokenizer(
+            os.path.join(self.tmp, "idx"), self.hf_tokenizer, bos_token="<BOS>", eos_token="<EOS>"
+        )
+        backend = step.load_tokenizer()
+        self.assertIsNone(backend.reference)
+        with self.assertRaisesRegex(ValueError, "BOS"):
+            MegatronTokenizer(os.path.join(self.tmp, "idx"), self.hf_tokenizer, bos_token="<EOS>").load_tokenizer()

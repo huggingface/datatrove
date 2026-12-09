@@ -2,6 +2,7 @@ import hashlib
 import json
 import re
 import struct
+from array import array
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -41,7 +42,8 @@ class MegatronTokenizedFile:
         token_size: int = 2,
     ):
         self.output_folder = get_datafolder(output_folder)
-        self.sequence_lengths = []
+        # compact per-document index (4 + 8 bytes per document; Python lists of ints took ~45)
+        self.sequence_lengths = array("i")
         self.filename = filename
         self.upload_block_size = upload_block_size
         self.token_size = token_size
@@ -49,12 +51,16 @@ class MegatronTokenizedFile:
         self.token_dtype_code = (
             4 if token_size == 4 else 8
         )  # NOTE(tj.solergibert) Megatron needs this dtype code in the .idx file | https://github.com/NVIDIA/Megatron-LM/blob/64cbae55ac85cd73fbadbc3c0d715c8123c5e13b/megatron/core/datasets/indexed_dataset.py#L41
-        self.document_indices = [0]  # NOTE(tj.solergibert) Megatron needs this document_indices field
+        self.document_indices = array("q", [0])  # NOTE(tj.solergibert) Megatron needs this document_indices field
 
         self.bin_file = self.output_folder.open(f"{self.filename}.bin", mode="wb", block_size=upload_block_size)
 
     def __len__(self):
-        return sum(self.sequence_lengths) if self.sequence_lengths else 0
+        return (
+            int(np.frombuffer(self.sequence_lengths, dtype=np.int32).sum(dtype=np.int64))
+            if self.sequence_lengths
+            else 0
+        )
 
     def close(self):
         """Close the files and save the .bin & .idx files"""
@@ -84,7 +90,10 @@ class MegatronTokenizedFile:
         # Numeric code for the DType
         self.idx_file.write(struct.pack("<B", self.token_dtype_code))
 
-        sequence_pointers = self._sequence_pointers(self.sequence_lengths)
+        lengths = (
+            np.frombuffer(self.sequence_lengths, dtype=np.int32) if self.sequence_lengths else np.zeros(0, np.int32)
+        )
+        sequence_pointers = self._sequence_pointers(lengths)
 
         # Number of sequences in the dataset
         sequence_count = len(self.sequence_lengths)
@@ -95,37 +104,31 @@ class MegatronTokenizedFile:
         self.idx_file.write(struct.pack("<Q", document_count))
 
         # Number of tokens per sequence
-        sequence_lengths = np.array(self.sequence_lengths, dtype=np.int32)
-        self.idx_file.write(sequence_lengths.tobytes(order="C"))
-        del sequence_lengths
+        self.idx_file.write(lengths.tobytes(order="C"))
 
         # Byte offsets for all sequences
-        sequence_pointers = np.array(sequence_pointers, dtype=np.int64)
         self.idx_file.write(sequence_pointers.tobytes(order="C"))
         del sequence_pointers
 
         # Sequence indices marking the end of each document
-        document_indices = np.array(self.document_indices, dtype=np.int64)
-        self.idx_file.write(document_indices.tobytes(order="C"))
+        self.idx_file.write(np.frombuffer(self.document_indices, dtype=np.int64).tobytes(order="C"))
 
         # Close
         self.idx_file.close()
 
-    def _sequence_pointers(self, sequence_lengths: list[int]) -> list[int]:
+    def _sequence_pointers(self, sequence_lengths) -> np.ndarray:
         """Build the sequence pointers per the sequence lengths and dtype size
 
         Args:
-            sequence_lengths (List[int]): The length of each sequence
+            sequence_lengths: The length of each sequence
 
         Returns:
-            List[int]: The pointer to the beginning of each sequence
+            np.ndarray: The pointer (int64 byte offset) to the beginning of each sequence
         """
-        curr_ptr = 0
-        list_ptr = []
-        for length in sequence_lengths:
-            list_ptr.append(curr_ptr)
-            curr_ptr += length * self.token_size
-        return list_ptr
+        lengths = np.asarray(sequence_lengths, dtype=np.int64)
+        if not len(lengths):
+            return np.zeros(0, dtype=np.int64)
+        return np.concatenate(([0], np.cumsum(lengths[:-1]))).astype(np.int64) * self.token_size
 
     def write(self, tokens: list[int]):
         """Write tokens to the files.
@@ -407,15 +410,35 @@ class _HuggingFaceBackend:
 
     name = "huggingface"
 
-    def __init__(self, name_or_path: str, protect_special_tokens: bool = True):
+    def __init__(
+        self,
+        name_or_path: str,
+        protect_special_tokens: bool = True,
+        keep_reference: bool = True,
+        lookup_tokens: Sequence[str] = (),
+    ):
+        """Load the tokenizer.
+
+        Args:
+            name_or_path: ``tokenizer.json`` path or HF hub name.
+            protect_special_tokens: encode with the protected copy (see the class docstring).
+            keep_reference: keep the original tokenizer (``reference``) for ids and decoding. With ``False`` it is
+                released before the protected copy is built (about half the memory); only the vocab size and the
+                ids of ``lookup_tokens`` stay available through `token_id`.
+            lookup_tokens: tokens whose ids `token_id` must answer when the reference is not kept.
+        """
         from tokenizers import Tokenizer
         from tokenizers import __version__ as tokenizers_version
 
         self.reference = load_tokenizer(name_or_path)
+        self.vocab_size = self.reference.get_vocab_size(with_added_tokens=True)
+        self._token_ids = {token: self.reference.token_to_id(token) for token in lookup_tokens if token is not None}
         config = json.loads(self.reference.to_str())
         added = config.get("added_tokens", [])
         self.special_ids = {token["id"] for token in added}
         self.tokenizer = self.reference
+        if protect_special_tokens and added and not keep_reference:
+            self.reference = self.tokenizer = None  # free it before building the copy, so its memory is reused
         if protect_special_tokens and added:
             model = config.get("model", {})
             if model.get("type") == "Unigram":
@@ -431,11 +454,18 @@ class _HuggingFaceBackend:
             config["added_tokens"] = []
             self.tokenizer = Tokenizer.from_str(json.dumps(config))
         self.version = tokenizers_version
-        self.vocab_size = self.reference.get_vocab_size(with_added_tokens=True)
 
     def token_id(self, token: str) -> int | None:
-        """Id of a token string in the original tokenizer, or None if it is not in the vocab."""
-        return self.reference.token_to_id(token)
+        """Id of a token string in the original tokenizer, or None if it is not in the vocab.
+
+        Raises:
+            KeyError: if the reference was released and ``token`` was not in ``lookup_tokens``.
+        """
+        if self.reference is not None:
+            return self.reference.token_to_id(token)
+        if token not in self._token_ids:
+            raise KeyError(f"{token!r} was not looked up before the reference tokenizer was released")
+        return self._token_ids[token]
 
     def encode_batch(self, texts: list[str]) -> list[list[int]]:
         """Encode texts without the tokenizer's own post-processing (BOS/EOS are added by the step)."""
@@ -668,7 +698,12 @@ class MegatronTokenizer(PipelineStep):
                     f"tokenizer BOS/EOS ({model_bos}, {model_eos}) != configured ({self.bos_id}, {self.eos_id})"
                 )
         else:
-            backend = _HuggingFaceBackend(self.tokenizer_name_or_path, self.protect_special_tokens)
+            backend = _HuggingFaceBackend(
+                self.tokenizer_name_or_path,
+                self.protect_special_tokens,
+                keep_reference=False,  # only the ids below are needed: about half the memory per worker
+                lookup_tokens=(self.bos_token, self.eos_token),
+            )
             for label, token, expected in (("BOS", self.bos_token, self.bos_id), ("EOS", self.eos_token, self.eos_id)):
                 if token is not None and backend.token_id(token) != expected:
                     raise ValueError(
