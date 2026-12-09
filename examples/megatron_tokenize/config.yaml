@@ -2,8 +2,9 @@
 # -> validate -> checks. Result: <output.idxbin>/pipeline_summary.json (RESULT: PASS / FAIL).
 #   python -m datatrove.pipeline.tokens.megatron_config --config config.yaml [--set run.tasks=64 ...]
 # run.executor: local  = every stage on this machine (run.workers processes at once)
-# run.executor: slurm  = every stage is a Slurm job array that starts after the previous one succeeded; run the
-#                        command on a login node, it returns once the jobs are submitted (see the slurm section).
+# run.executor: slurm  = every stage is a Slurm job array that starts once the stages it reads from succeeded
+#                        (verify and combine run at the same time); run the command on a login node, it returns
+#                        once the jobs are submitted (see the slurm section).
 # Only input.path, output.idxbin and tokenizer.path are required; everything else shows its default.
 input:
   path: /data/text/my_topic            # folder with the text parquet files
