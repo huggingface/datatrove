@@ -566,6 +566,40 @@ python -m datatrove.pipeline.tokens.megatron_config --config config.yaml --set r
 python -m datatrove.pipeline.tokens.megatron_config --config config.yaml --executor slurm --set run.tasks=512  # cluster
 ```
 
+Quick start from a clone of this repository:
+1. Install: `pip install -e ".[tokenization]"` (sentencepiece 0.2.1, tokenizers, pyarrow, pyyaml).
+2. Get the tokenizer file: it is not part of the repository. Use the SentencePiece `.model` or the HuggingFace
+   `tokenizer.json` your model was trained with, and check it with `tokenizer.sha256` if needed.
+3. Copy [config.yaml](examples/megatron_tokenize/config.yaml) and set `input.path`, `output.idxbin`,
+   `output.parquet` (or `null`) and `tokenizer.path`. Check it with `--check` (loads the tokenizer, runs nothing).
+4. Run it (commands above). Exit code 0 = PASS (on Slurm: jobs submitted), 1 = a check failed, 2 = bad config.
+
+Input: parquet files under `input.path` (any depth) with a `uuid` and a `text` column, and optionally
+`quality_label` (`high`/`medium` go to `high/`, anything else to `low/`; `input.quality_key: null` = no split).
+
+Output:
+```
+<output.idxbin>/                   # Megatron data
+  high/ low/                       #   <rank>_<shard>.bin / .idx / .uuids.txt
+  manifests/<rank>.json            #   per task: shards, documents and tokens written, documents skipped
+  pipeline_summary.json            #   every check and the result (passed: true/false)
+  _verify/  _datatrove_logs*/      #   reports and logs (one logging folder per stage)
+<output.parquet>/high/ low/        # tokenized parquet: uuid, tokens, num_tokens (same ids as the .bin)
+<output.idxbin>_combined/          # only with combine.enabled: merged_<name>_<bucket>_<n>.bin/.idx + combine_plan.json
+```
+
+Options worth knowing:
+- `run.tokenizer_threads: auto`: threads per task (CPUs / workers, or the Slurm `cpus_per_task`); does not change
+  the output.
+- `combine.enabled` / `combine.target_size`: merge the shards of each bucket into one file, or into files of at most
+  that size.
+- `combine.link_single_source: false`: `true` hard-links (instead of copying) a merged shard that has a single input;
+  faster, but re-running the tokenizer into the same folder then also changes the merged shard.
+- `validate.skip_rescan: false`: `true` skips the validate stage when it would only re-read the shards verify already
+  checked (no combine, no decoding).
+- Re-running the same command resumes: finished tasks are skipped. Keep `run.tasks` the same between runs, and use a
+  new `output.idxbin` (or delete the old one) when the settings change.
+
 The steps can also be run on their own:
 ```bash
 # check the tokenizer output against its parquet and input
