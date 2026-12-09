@@ -12,6 +12,8 @@ import numpy as np
 
 from datatrove.pipeline.tokens.megatron_combine import (
     MegatronShardMerger,
+    MergeTask,
+    SourceShard,
     bin_pattern_from_pattern,
     combine_results,
     config_from_idxbin,
@@ -1009,16 +1011,18 @@ class TestCrashSafeMerge(_Tmp):
     def test_crash_during_merge_leaves_nothing(self):
         from unittest import mock
 
-        real_copy = shutil.copyfileobj
+        import datatrove.pipeline.tokens.megatron_combine as combine
+
+        real_append = combine._append_file
         calls = []
 
-        def crash_on_second(src, dst, length=0):
+        def crash_on_second(src, out_fd):  # the second input's copy fails
             calls.append(1)
             if len(calls) == 2:
                 raise OSError("disk full")
-            return real_copy(src, dst, length)
+            return real_append(src, out_fd)
 
-        with mock.patch("datatrove.pipeline.tokens.megatron_combine.shutil.copyfileobj", side_effect=crash_on_second):
+        with mock.patch.object(combine, "_append_file", side_effect=crash_on_second):
             result = run_merge_task(self.task)
         self.assertEqual(result["status"], "error")
         self.assertIn("disk full", result["error"])
@@ -1347,3 +1351,115 @@ class TestAssignTasks(_Tmp):
         self.assertEqual((totals["tasks"], totals["merged_shards"]), (6, 6))
         for i in range(6):
             self.assertEqual(len(read_docs(self.p("out", "s", f"b{i}", f"merged_s_b{i}_000000"))), i + 1)
+
+
+class TestFastCopy(_Tmp):
+    """Merged .bin files are copied inside the kernel when possible, with a fallback that gives the same bytes."""
+
+    def setUp(self):
+        super().setUp()
+        rng = np.random.default_rng(0)
+        self.prefixes = []
+        for i, docs in enumerate((300, 1, 2000)):
+            prefix = self.p("in", f"{i:05d}_0000")
+            write_shard(prefix, [list(rng.integers(0, 60000, 50)) for _ in range(docs)])
+            self.prefixes.append(prefix)
+        self.expected = b"".join(open(f"{p}.bin", "rb").read() for p in self.prefixes)
+
+    def merged(self, name: str) -> bytes:
+        merge_indexed_shards(self.prefixes, self.p("out", name))
+        with open(self.p("out", f"{name}.bin"), "rb") as f:
+            return f.read()
+
+    def test_every_copy_path_gives_the_same_bytes(self):
+        from unittest import mock
+
+        import datatrove.pipeline.tokens.megatron_combine as combine
+
+        self.assertEqual(self.merged("kernel"), self.expected)
+        with mock.patch.object(combine, "_COPY_BLOCK", 1000):  # many partial kernel copies
+            self.assertEqual(self.merged("small_blocks"), self.expected)
+
+        def fail(*args):
+            raise OSError(18, "Invalid cross-device link")
+
+        calls = {"n": 0}
+        real_sendfile = os.sendfile
+
+        def fail_midway(*args):  # copies some blocks, then refuses: the rest must be copied another way
+            calls["n"] += 1
+            if calls["n"] > 2:
+                raise OSError(95, "Operation not supported")
+            return real_sendfile(*args)
+
+        with (
+            mock.patch.object(combine.os, "copy_file_range", fail, create=True),
+            mock.patch.object(combine.os, "sendfile", fail),
+        ):
+            self.assertEqual(self.merged("no_kernel_copy"), self.expected)
+        with (
+            mock.patch.object(combine, "_COPY_BLOCK", 1000),
+            mock.patch.object(combine.os, "copy_file_range", None, create=True),
+            mock.patch.object(combine.os, "sendfile", fail_midway),
+        ):
+            self.assertEqual(self.merged("fails_midway"), self.expected)
+        self.assertGreater(calls["n"], 2)
+        for name in ("kernel", "small_blocks", "no_kernel_copy", "fails_midway"):
+            with open(self.p("out", f"{name}.idx"), "rb") as a, open(self.p("out", "kernel.idx"), "rb") as b:
+                self.assertEqual(a.read(), b.read())
+
+    def test_source_that_shrinks_fails(self):
+        from unittest import mock
+
+        import datatrove.pipeline.tokens.megatron_combine as combine
+
+        real_fstat = os.fstat
+
+        def bigger(fd):  # report more bytes than the file has
+            st = real_fstat(fd)
+            return os.stat_result((*st[:6], st.st_size + 10, *st[7:]))
+
+        with (
+            mock.patch.object(combine.os, "fstat", bigger),
+            open(self.p("dst"), "wb", buffering=0) as out,
+            self.assertRaisesRegex(ValueError, "shorter"),
+        ):
+            combine._append_file(f"{self.prefixes[0]}.bin", out.fileno())
+
+    def test_link_single_source(self):
+        from unittest import mock
+
+        source = SourceShard(
+            ("c",), self.prefixes[0], f"{self.prefixes[0]}.bin", f"{self.prefixes[0]}.idx", 0, 0, None
+        )
+        same_file = lambda prefix: os.path.samefile(f"{prefix}.bin", f"{self.prefixes[0]}.bin")  # noqa: E731
+        copied = run_merge_task(MergeTask(0, ("c",), self.p("out", "copy"), (source,), 0, 0))
+        linked = run_merge_task(MergeTask(0, ("c",), self.p("out", "link"), (source,), 0, 0), link_single_source=True)
+        self.assertEqual((copied["status"], linked["status"]), ("copied_single_source", "copied_single_source"))
+        self.assertFalse(same_file(self.p("out", "copy")))  # default: a real copy
+        self.assertTrue(same_file(self.p("out", "link")))
+        with mock.patch.object(os, "link", side_effect=OSError(18, "Invalid cross-device link")):
+            fallback = run_merge_task(
+                MergeTask(0, ("c",), self.p("out", "fallback"), (source,), 0, 0), link_single_source=True
+            )
+        self.assertEqual(fallback["status"], "copied_single_source")
+        self.assertFalse(same_file(self.p("out", "fallback")))
+        for name in ("copy", "link", "fallback"):
+            for ext in (".bin", ".idx"):
+                with open(self.p("out", f"{name}{ext}"), "rb") as a, open(f"{self.prefixes[0]}{ext}", "rb") as b:
+                    self.assertEqual(a.read(), b.read())
+
+
+@require_sentencepiece
+@require_pyarrow
+@require_yaml
+class TestLinkSingleSourceConfig(_PipelineBase):
+    def test_option_reaches_the_merger_and_is_off_by_default(self):
+        from datatrove.pipeline.tokens.megatron_config import load_config, stage_pipelines
+
+        def merger(**combine):
+            stages = {s: p for s, p, _ in stage_pipelines(load_config(self.config(combine=combine)))}
+            return stages["combine"][0]
+
+        self.assertFalse(merger().link_single_source)
+        self.assertTrue(merger(link_single_source=True).link_single_source)

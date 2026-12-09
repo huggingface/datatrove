@@ -211,6 +211,8 @@ class CombineConfig:
         name: category name used for the generated config (default: the ``output.idxbin`` folder name).
         target_size: max ``.bin`` per merged shard (``None`` = one shard per category).
         overwrite: replace existing merged shards.
+        link_single_source: hard-link (not copy) a merged shard that has only one input. Off by default: the two
+            names then share one file, so re-running the tokenizer into ``output.idxbin`` changes the merged shard.
         tasks: datatrove tasks; merge tasks are split between them by size (default 32).
         workers: tasks at the same time (as ``run.workers``).
     """
@@ -221,6 +223,7 @@ class CombineConfig:
     name: str | None = None
     target_size: str | int | None = None
     overwrite: bool = False
+    link_single_source: bool = False
     tasks: int | None = None
     workers: int = -1
 
@@ -857,6 +860,7 @@ def stage_pipelines(
             combined_root(config),
             comb.target_size,
             overwrite=comb.overwrite,
+            link_single_source=comb.link_single_source,
             lazy=True,
             idxbin_root=config.output.idxbin,
             name=comb.name,

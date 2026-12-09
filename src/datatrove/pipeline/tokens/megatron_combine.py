@@ -361,6 +361,39 @@ def _read_idx_arrays(idx_path: str, multimodal: bool) -> tuple[int, np.ndarray, 
     return code, lengths, doc_indices, modes
 
 
+def _append_file(src: str, out_fd: int) -> None:
+    """Append the file ``src`` at the current position of ``out_fd``, copying inside the kernel when it can
+    (``copy_file_range``, else ``sendfile``: no trip through Python, and a server-side copy on some network file
+    systems), else with reads and writes."""
+    with open(src, "rb") as f:
+        size, done = os.fstat(f.fileno()).st_size, 0
+        for kernel_copy in (getattr(os, "copy_file_range", None), getattr(os, "sendfile", None)):
+            if kernel_copy is None:
+                continue
+            try:
+                while done < size:
+                    if kernel_copy is os.sendfile:
+                        n = os.sendfile(out_fd, f.fileno(), done, min(size - done, _COPY_BLOCK))
+                    else:
+                        n = kernel_copy(f.fileno(), out_fd, min(size - done, _COPY_BLOCK), done)
+                    if n == 0:
+                        break
+                    done += n
+            except OSError:  # not supported here (e.g. across file systems): carry on from ``done`` another way
+                continue
+            if done == size:
+                return
+        f.seek(done)
+        while done < size:
+            chunk = f.read(min(_COPY_BLOCK, size - done))
+            if not chunk:
+                raise ValueError(f"{src} got shorter while it was being copied")
+            view = memoryview(chunk)
+            while view:
+                view = view[os.write(out_fd, view) :]
+            done += len(chunk)
+
+
 def merge_indexed_shards(prefixes: list[str], output_prefix: str, multimodal: bool = False) -> None:
     """Merge ``.bin/.idx`` shards into one, in the given order.
 
@@ -392,10 +425,9 @@ def merge_indexed_shards(prefixes: list[str], output_prefix: str, multimodal: bo
     code = codes.pop()
     itemsize = _DTYPE_SIZES[code]
     bin_partial, idx_partial = f"{output_prefix}.bin{_PARTIAL}", f"{output_prefix}.idx{_PARTIAL}"
-    with open(bin_partial, "wb") as out:
+    with open(bin_partial, "wb", buffering=0) as out:
         for prefix in prefixes:
-            with open(f"{prefix}.bin", "rb") as f:
-                shutil.copyfileobj(f, out, _COPY_BLOCK)
+            _append_file(f"{prefix}.bin", out.fileno())
     total_seq = sum(m[1] for m in meta)
     total_doc = 1 + sum(m[2] - 1 for m in meta)
     with open(idx_partial, "wb") as out:
@@ -425,9 +457,18 @@ def merge_indexed_shards(prefixes: list[str], output_prefix: str, multimodal: bo
     os.replace(idx_partial, f"{output_prefix}.idx")
 
 
-def _copy_single_source(source: SourceShard, output_prefix: str) -> None:
-    """Copy one shard to ``output_prefix`` (via ``.partial`` files, renamed when both copies are complete)."""
+def _copy_single_source(source: SourceShard, output_prefix: str, link: bool = False) -> None:
+    """Copy one shard to ``output_prefix`` (via ``.partial`` files, renamed when both copies are complete).
+
+    With ``link``, hard-link the files instead of copying them when the file system allows it (no bytes written,
+    but the merged shard *is* the tokenizer's shard: rewriting one rewrites the other)."""
     for src, ext in ((source.bin_path, ".bin"), (source.idx_path, ".idx")):
+        if link:
+            try:
+                os.link(src, f"{output_prefix}{ext}{_PARTIAL}")
+                continue
+            except OSError as e:  # e.g. another file system: copy
+                logger.warning(f"cannot hard-link {src} ({e}); copying it")
         shutil.copy2(src, f"{output_prefix}{ext}{_PARTIAL}")
     for ext in (".bin", ".idx"):
         os.replace(f"{output_prefix}{ext}{_PARTIAL}", f"{output_prefix}{ext}")
@@ -539,9 +580,15 @@ def _write_sidecars(task: MergeTask, status: str, elapsed: float) -> dict:
     return result
 
 
-def run_merge_task(task: MergeTask, overwrite: bool = False, dry_run: bool = False, multimodal: bool = False) -> dict:
+def run_merge_task(
+    task: MergeTask,
+    overwrite: bool = False,
+    dry_run: bool = False,
+    multimodal: bool = False,
+    link_single_source: bool = False,
+) -> dict:
     """Run one merge task; returns its result record (``status``: ok, copied_single_source, skipped_existing,
-    dry_run or error)."""
+    dry_run or error). ``link_single_source``: hard-link a task's only source instead of copying it."""
     started = time.perf_counter()
     base = {
         "task_id": task.task_id,
@@ -563,7 +610,7 @@ def run_merge_task(task: MergeTask, overwrite: bool = False, dry_run: bool = Fal
     try:
         os.makedirs(os.path.dirname(task.output_prefix), exist_ok=True)
         if len(task.source_prefixes) == 1:
-            _copy_single_source(task.source_prefixes[0], task.output_prefix)
+            _copy_single_source(task.source_prefixes[0], task.output_prefix, link_single_source)
             status = "copied_single_source"
         else:
             merge_indexed_shards([s.prefix for s in task.source_prefixes], task.output_prefix, multimodal)
@@ -615,6 +662,9 @@ class MegatronShardMerger(PipelineStep):
         lazy: build the plan when the step runs.
         idxbin_root: tokenizer output to generate the config from (with ``data_config=None``).
         name: source name of the generated config (default: the ``idxbin_root`` folder name).
+        link_single_source: hard-link (not copy) the input of a merged shard that has only one input. Saves the
+            copy, but the two names then share the same file: re-running the tokenizer into the same folder also
+            changes the merged shard.
     """
 
     name = "🧩 Megatron shard merger"
@@ -632,6 +682,7 @@ class MegatronShardMerger(PipelineStep):
         lazy: bool = False,
         idxbin_root: str | None = None,
         name: str | None = None,
+        link_single_source: bool = False,
     ):
         super().__init__()
         if data_config is None and idxbin_root is None:
@@ -655,6 +706,7 @@ class MegatronShardMerger(PipelineStep):
         self.dry_run = dry_run
         self.multimodal = multimodal
         self.lazy = lazy
+        self.link_single_source = link_single_source
         self._tasks: list[MergeTask] | None = None
         if not lazy:
             self._tasks = self.plan(write=True)
@@ -693,7 +745,7 @@ class MegatronShardMerger(PipelineStep):
         results = []
         for task in assign_tasks(self.tasks, world_size)[rank]:
             with self.track_time(unit="task"):
-                result = run_merge_task(task, self.overwrite, self.dry_run, self.multimodal)
+                result = run_merge_task(task, self.overwrite, self.dry_run, self.multimodal, self.link_single_source)
             results.append(result)
             self.stat_update(result["status"])
             self.stat_update("input_bin_bytes", value=task.total_bin_bytes)
@@ -792,6 +844,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--dry-run", action="store_true", help="write combine_plan.json only")
     parser.add_argument("--multimodal", action="store_true")
+    parser.add_argument(
+        "--link-single-source", action="store_true", help="hard-link (not copy) a merged shard's only input"
+    )
     parser.add_argument("--tasks", type=int, default=None, help="datatrove tasks (default: number of merge tasks)")
     parser.add_argument("--workers", type=int, default=-1)
     parser.add_argument("--logging-dir", default=None, help="default: <output-root>/_datatrove_logs")
@@ -807,6 +862,7 @@ def main(argv: list[str] | None = None) -> int:
             args.overwrite,
             args.dry_run,
             args.multimodal,
+            link_single_source=args.link_single_source,
         )
     except (ValueError, OSError) as e:
         sys.stderr.write(f"config error: {e}\n")

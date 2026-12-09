@@ -52,6 +52,7 @@ combine:                               # optional: merge the shards (same result
   name: null                           # category name of the generated config (default: idxbin folder name)
   target_size: null                    # max .bin per merged shard, e.g. 16GB; null = one shard per category
   overwrite: false
+  link_single_source: false            # true: hard-link (not copy) single-input shards; re-tokenizing then changes them
   tasks: null                          # default 32; merge tasks are split between them by size
   workers: -1
 validate:                              # check every document of the final shards, then the totals
