@@ -39,7 +39,7 @@ PARQUET = "/data/tokenized/my_topic"  # tokenized parquet output (None = not wri
 TOKENIZER = "/path/to/tokenizer.model"  # SentencePiece .model or HF tokenizer.json
 VOCAB_SIZE, BOS_ID, EOS_ID = 256000, 1, 2
 COMBINE = True  # merge the shards of each bucket
-COMBINE_TARGET_SIZE = None  # e.g. "16GB"; None = one merged shard per bucket
+COMBINE_TARGET_SIZE = "16GB"  # max .bin per merged shard; None = one merged shard per bucket
 TARGET_SHARD_SIZE = "20GB"  # max .bin per tokenizer shard
 
 TASKS = 140  # tokenize tasks (e.g. ~10 nodes x 14); keep it fixed when re-running

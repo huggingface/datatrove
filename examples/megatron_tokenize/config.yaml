@@ -36,7 +36,7 @@ sharding:
 filter:
   min_tokens: 3                        # including BOS/EOS
 run:
-  tasks: 1                             # input files are split across tasks; keep it fixed to resume a run
+  tasks: 140                           # ~10 nodes x 14 (112 CPUs / 8 per task); <= number of input files; keep it fixed to resume a run
   workers: -1                          # tasks at the same time per machine (-1 = one per CPU, at most tasks)
   tokenizer_threads: auto              # threads per task, HF and .model (auto = CPUs / workers; slurm: cpus_per_task)
   batch_size: 1000
@@ -47,11 +47,11 @@ verify:                                # check .bin/.idx vs parquet, manifests a
   forbid_special_tokens: true          # fail if a special/control id appears inside a document
   workers: -1
 combine:                               # optional: merge the shards (same result as final/combiner)
-  enabled: false
+  enabled: true
   output: null                         # default: <output.idxbin>_combined
   data_config: null                    # combiner YAML; default: one category per bucket folder of output.idxbin
   name: null                           # category name of the generated config (default: idxbin folder name)
-  target_size: null                    # max .bin per merged shard, e.g. 16GB; null = one shard per category
+  target_size: 16GB                    # max .bin per merged shard; null = one shard per category
   overwrite: false
   link_single_source: false            # true: hard-link (not copy) single-input shards; re-tokenizing then changes them
   tasks: null                          # default 32; merge tasks are split between them by size
