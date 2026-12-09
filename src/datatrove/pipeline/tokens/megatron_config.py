@@ -1086,4 +1086,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Run the imported module's main, not this copy (`python -m` loads this file as `__main__`): the Slurm executors
+    # pickle the pipeline steps, and steps defined in `__main__` would be pickled by value, without the functions
+    # they call (the checks job then fails with a NameError). Imported, they are pickled by reference.
+    from datatrove.pipeline.tokens.megatron_config import main as _main
+
+    sys.exit(_main())

@@ -774,6 +774,24 @@ class TestSlurmPipeline(_PipelineBase):
         self.assertEqual(main(["--config", self.slurm_config()]), 0)
         self.assertEqual(len(self.slurm.jobs()), before)
 
+    def test_submitted_with_python_dash_m(self):
+        """The usual command line: `python -m datatrove.pipeline.tokens.megatron_config` (the module is `__main__`)."""
+        import subprocess
+        import sys
+
+        out = subprocess.run(
+            [sys.executable, "-m", "datatrove.pipeline.tokens.megatron_config", "--config", self.slurm_config()],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ, PATH=self.slurm.path),
+        )
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        status = self.slurm.run_jobs()
+        self.assertEqual(set(status.values()), {0}, status)
+        summary = self.summary()
+        self.assertTrue(summary["passed"], summary["checks"])
+        self.assertEqual(summary["checks"]["documents"]["combined"], 57)
+
     def test_failed_check_fails_the_last_job(self):
         from datatrove.pipeline.tokens.megatron_config import main
 
