@@ -1069,3 +1069,61 @@ class TestValidatorScan(_Tmp):
         to_check, counts = step._scan(IndexedShard(self.p("w", "s")), 0, 20)
         self.assertEqual(to_check, [0, 10])
         self.assertEqual(counts["checked"], 20)
+
+
+@require_sentencepiece
+@require_pyarrow
+@require_yaml
+class TestSkipRescan(_PipelineBase):
+    """validate.skip_rescan leaves out the validate stage only when it would re-read the shards verify checked."""
+
+    def stages(self, **sections) -> list[str]:
+        from datatrove.pipeline.tokens.megatron_config import load_config, stage_pipelines
+
+        return [s for s, _, _ in stage_pipelines(load_config(self.config(**sections)))]
+
+    def test_when_the_stage_is_left_out(self):
+        off = {"combine": {"enabled": False}}
+        self.assertNotIn("validate", self.stages(validate={"skip_rescan": True}, **off))
+        self.assertIn("validate", self.stages(validate={"skip_rescan": False}, **off))  # default
+        self.assertIn("validate", self.stages(validate={"skip_rescan": True}))  # merged shards are new files
+        self.assertIn("validate", self.stages(validate={"skip_rescan": True, "decode_rate": 0.1}, **off))
+        self.assertIn("validate", self.stages(validate={"skip_rescan": True}, verify={"enabled": False}, **off))
+
+    def test_run_without_the_rescan(self):
+        from datatrove.pipeline.tokens.megatron_config import main
+
+        path = self.config(combine={"enabled": False}, validate={"skip_rescan": True})
+        self.assertEqual(main(["--config", path]), 0)
+        summary = self.summary()
+        self.assertTrue(summary["passed"], summary["checks"])
+        self.assertTrue(summary["checks"]["validation_skipped"]["ok"])
+        self.assertEqual(summary["checks"]["documents"], {"tokenised": 57, "verified": 57, "ok": True})
+        self.assertNotIn("total_failed", summary["checks"])
+        self.assertFalse(os.path.exists(self.p("idx", "topic", "_validation")))
+
+    def test_damage_is_still_caught(self):
+        from datatrove.pipeline.tokens.megatron_config import main
+
+        path = self.config(combine={"enabled": False}, validate={"skip_rescan": True})
+        self.assertEqual(main(["--config", path, "--stage", "tokenize"]), 0)
+        shard = self.p("idx", "topic", "high", "00000_0000.bin")
+        tokens = np.fromfile(shard, np.uint16)
+        tokens[0] = 9
+        tokens.tofile(shard)
+        self.assertEqual(main(["--config", path, "--stage", "finish"]), 1)
+        self.assertFalse(self.summary()["checks"]["tokenised_output_verifies"]["ok"])
+
+    def test_slurm_chain_without_validate(self):
+        from datatrove.pipeline.tokens.megatron_config import build_stage_executors, load_config
+
+        config = load_config(
+            self.config(
+                combine={"enabled": False},
+                validate={"skip_rescan": True},
+                run={"executor": "slurm"},
+                slurm={"partition": "p"},
+            )
+        )
+        executors = build_stage_executors(config)
+        self.assertEqual([e.job_name for e in executors], ["megatron_tokenize", "megatron_verify", "megatron_checks"])

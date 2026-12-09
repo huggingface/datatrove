@@ -485,6 +485,8 @@ def merge_verify_reports(report_paths: list[str], expected_manifests: int | None
             merged = checks.setdefault(name, {"ok": True, "failures": 0})
             merged["failures"] += check["failures"]
             merged["ok"] = merged["ok"] and check["ok"]
+            if "documents_checked" in check:
+                merged["documents_checked"] = merged.get("documents_checked", 0) + check["documents_checked"]
         problems += report["problems"][: _MAX_PROBLEMS - len(problems)]
     complete = bool(by_rank) and sorted(by_rank) == list(range(world))
     if expected_manifests is not None:

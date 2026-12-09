@@ -63,6 +63,7 @@ validate:                              # check every document of the final shard
   max_docs_per_shard: null             # smoke tests: only the first N documents per shard
   tasks: null                          # default 32; the chunks are split evenly over the tasks
   workers: -1
+  skip_rescan: false                   # true: no 2nd full read when combine is off (verify already checks every doc)
 slurm:                                 # used with run.executor: slurm
   partition: null                      # required, e.g. defq
   time: "24:00:00"                     # default per array task

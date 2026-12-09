@@ -236,6 +236,10 @@ class ValidateConfig:
         max_docs_per_shard: only check the first N documents of each shard (smoke tests).
         tasks: datatrove tasks; the chunks are split evenly over them (default 32).
         workers: tasks at the same time (as ``run.workers``).
+        skip_rescan: leave out the validate stage when it would only read the same shards again: combine is off,
+            the verify stage runs (it already checks every document: BOS/EOS, length, id range, special ids,
+            parquet == .bin) and no decoding is asked for. The final checks then use the verify results and no
+            ``validation_failures.json`` is written. Default ``false`` (every document is checked twice).
     """
 
     enabled: bool = True
@@ -246,6 +250,7 @@ class ValidateConfig:
     max_docs_per_shard: int | None = None
     tasks: int | None = None
     workers: int = -1
+    skip_rescan: bool = False
 
 
 @dataclass
@@ -675,6 +680,19 @@ def verify_output(config: MegatronTokenizeConfig) -> str:
     return os.path.join(config.output.idxbin, "_verify")
 
 
+def validation_rescan_skipped(config: MegatronTokenizeConfig) -> bool:
+    """Whether the validate stage is left out (``validate.skip_rescan`` and it would only re-read verified shards)."""
+    val = config.validate
+    return (
+        val.enabled
+        and val.skip_rescan
+        and config.verify.enabled
+        and not config.combine.enabled
+        and val.decode_rate == 0
+        and val.num_decode_samples == 0
+    )
+
+
 def stage_logging_dir(config: MegatronTokenizeConfig, stage: str) -> str:
     """datatrove logs, stats and completion markers of a stage (``<idxbin>/_datatrove_logs[_<stage>]``)."""
     base = config.output.logging_dir or f"{config.output.idxbin}/_datatrove_logs"
@@ -744,7 +762,11 @@ def pipeline_checks(config: MegatronTokenizeConfig) -> dict:
         checks["bin_bytes"] = {"tokenised": bin_bytes, "combined": combined["bin_bytes"]}
         checks["bin_bytes"]["ok"] = bin_bytes == combined["bin_bytes"]
         final = "combined"
-    if config.validate.enabled:
+    if validation_rescan_skipped(config):
+        verified_docs = summary["verify"]["checks"].get("bos_eos", {}).get("documents_checked", 0)
+        checks["validation_skipped"] = {"reason": "validate.skip_rescan: same shards as verify", "ok": True}
+        checks["documents"] = {"tokenised": final_docs, "verified": verified_docs, "ok": final_docs == verified_docs}
+    elif config.validate.enabled:
         output = validation_output(config)
         validation = merge_validation_reports(
             sorted(glob.glob(os.path.join(output, "reports", "*.json"))),
@@ -840,7 +862,7 @@ def stage_pipelines(
             name=comb.name,
         )
         out.append(("combine", [merger], comb.tasks or 32))
-    if "validate" in stages and val.enabled:
+    if "validate" in stages and val.enabled and not validation_rescan_skipped(config):
         validator = MegatronShardValidator(
             validated_root(config),
             validation_output(config),
