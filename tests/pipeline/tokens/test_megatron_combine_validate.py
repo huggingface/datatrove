@@ -1215,3 +1215,51 @@ class TestPlanFromManifests(_PipelineBase):
         path = self.tokenize(combine={"enabled": False})
         os.remove(self.p("idx", "topic", "high", "00000_0000.idx"))
         self.assertEqual(main(["--config", path, "--stage", "finish"]), 1)
+
+
+class TestAssignTasks(_Tmp):
+    """Merge tasks are split between ranks by size (largest first, to the least-loaded rank)."""
+
+    @staticmethod
+    def tasks(sizes: list[int]):
+        from datatrove.pipeline.tokens.megatron_combine import MergeTask
+
+        return [MergeTask(i, ("c",), f"/o/{i}", (), size, 0) for i, size in enumerate(sizes)]
+
+    def test_every_task_once_and_balanced(self):
+        from datatrove.pipeline.tokens.megatron_combine import assign_tasks
+
+        rng = np.random.default_rng(0)
+        sizes = [int(x) for x in rng.integers(1, 10**9, 200)] + [5 * 10**9] * 3
+        tasks = self.tasks(sizes)
+        for world in (1, 3, 8, 64, 300):
+            shares = assign_tasks(tasks, world)
+            self.assertEqual(len(shares), world)
+            self.assertEqual(sorted(t.task_id for s in shares for t in s), list(range(len(tasks))))
+            loads = [sum(t.total_bin_bytes for t in s) for s in shares]
+            # greedy largest-first: the most loaded rank is at most the average plus one task
+            self.assertLessEqual(max(loads), sum(sizes) / world + max(sizes))
+            for share in shares:
+                self.assertEqual(share, sorted(share, key=lambda t: (-t.total_bin_bytes, t.task_id)))
+            self.assertEqual(shares, assign_tasks(list(reversed(tasks)), world))  # independent of input order
+
+    def test_better_than_round_robin(self):
+        from datatrove.pipeline.tokens.megatron_combine import assign_tasks
+
+        tasks = self.tasks([100, 1, 100, 1, 100, 1, 100, 1])  # round-robin over 2 ranks: 400 vs 4
+        loads = [sum(t.total_bin_bytes for t in s) for s in assign_tasks(tasks, 2)]
+        self.assertEqual(sorted(loads), [202, 202])
+
+    def test_ranks_together_merge_everything(self):
+        for i in range(6):
+            write_shard(self.p("idx", f"b{i}", "00000_0000"), [[1, 5, 6, 2]] * (i + 1))
+        quality = [{"name": f"b{i}", "paths": [self.p("idx", f"b{i}") + "/*"]} for i in range(6)]
+        config = {"data": {"sources": [{"name": "s", "quality": quality}]}}
+        step = MegatronShardMerger(config, self.p("out"))
+        for rank in range(4):
+            step.run(None, rank, 4)
+        totals = combine_results(self.p("out"))
+        self.assertTrue(totals["complete"], totals)
+        self.assertEqual((totals["tasks"], totals["merged_shards"]), (6, 6))
+        for i in range(6):
+            self.assertEqual(len(read_docs(self.p("out", "s", f"b{i}", f"merged_s_b{i}_000000"))), i + 1)

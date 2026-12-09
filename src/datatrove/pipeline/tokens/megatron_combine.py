@@ -32,6 +32,7 @@ Local filesystems only (like the original).
 
 import argparse
 import glob
+import heapq
 import json
 import os
 import re
@@ -253,6 +254,19 @@ def plan_from_sources(
                 )
             )
     return tasks
+
+
+def assign_tasks(tasks: list[MergeTask], world_size: int) -> list[list[MergeTask]]:
+    """Split the merge tasks between ``world_size`` ranks so each rank gets about the same number of bytes: largest
+    task first, each to the rank with the fewest bytes so far (lowest rank on ties). Deterministic, so every rank
+    computes the same split on its own. Each rank's tasks come largest first."""
+    shares: list[list[MergeTask]] = [[] for _ in range(world_size)]
+    loads = [(0, rank) for rank in range(world_size)]
+    for task in sorted(tasks, key=lambda t: (-(t.total_bin_bytes + t.total_idx_bytes), t.task_id)):
+        load, rank = heapq.heappop(loads)
+        shares[rank].append(task)
+        heapq.heappush(loads, (load + task.total_bin_bytes + task.total_idx_bytes, rank))
+    return shares
 
 
 def plan_combine(
@@ -676,7 +690,7 @@ class MegatronShardMerger(PipelineStep):
         if self.lazy:
             self._tasks = self.plan(write=rank == 0)
         results = []
-        for task in self.tasks[rank::world_size]:
+        for task in assign_tasks(self.tasks, world_size)[rank]:
             with self.track_time(unit="task"):
                 result = run_merge_task(task, self.overwrite, self.dry_run, self.multimodal)
             results.append(result)
