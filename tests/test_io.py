@@ -3,17 +3,20 @@ import multiprocessing
 import os
 import shutil
 import tempfile
+import threading
 import time
 import unittest
 from functools import partial
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
 import boto3
 import moto
 from huggingface_hub import HfFileSystem
+from huggingface_hub.utils import httpx
 
-from datatrove.io import DataFolder, get_datafolder, get_shard_from_paths_file, safely_create_file
+from datatrove.io import DataFolder, download_file, get_datafolder, get_shard_from_paths_file, safely_create_file
 
 
 EXAMPLE_DIRS = ("/home/testuser/somedir", "file:///home/testuser2/somedir", "s3://test-bucket/somedir")
@@ -174,6 +177,109 @@ class TestIOBuckets(unittest.TestCase):
         self.assertEqual(shard_0, ["file_0.parquet", "file_3.parquet"])
         self.assertEqual(shard_1, ["file_1.parquet", "file_4.parquet"])
         self.assertEqual(shard_2, ["file_2.parquet", "file_5.parquet"])
+
+
+class TestDownloadFile(unittest.TestCase):
+    PAYLOAD = b"datatrove-http-download-test-payload\n" * 1024
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        payload = cls.PAYLOAD
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path == "/file.bin":
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                elif self.path == "/redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "/file.bin")
+                    self.end_headers()
+                elif self.path == "/no-length":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(payload)
+                else:
+                    self.send_response(500)
+                    self.end_headers()
+
+            def log_message(self, format: str, *args) -> None:
+                return None
+
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        cls.base_url = f"http://127.0.0.1:{cls.server.server_port}"
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=5)
+
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp_dir)
+
+    def test_download_http_bypasses_fsspec(self) -> None:
+        dest = os.path.join(self.tmp_dir, "nested", "file.bin")
+        with patch("datatrove.io.get_fs_token_paths", side_effect=AssertionError("fsspec must not be called")):
+            download_file(f"{self.base_url}/file.bin", dest, progress=False)
+        self.assertEqual(Path(dest).read_bytes(), self.PAYLOAD)
+        self.assertEqual(os.listdir(os.path.dirname(dest)), ["file.bin"])
+
+    def test_download_http_follows_redirects_with_progress(self) -> None:
+        dest = os.path.join(self.tmp_dir, "redirected.bin")
+        with patch("datatrove.io.get_fs_token_paths", side_effect=AssertionError("fsspec must not be called")):
+            download_file(f"{self.base_url}/redirect", dest, progress=True)
+        self.assertEqual(Path(dest).read_bytes(), self.PAYLOAD)
+
+    def test_download_http_without_content_length(self) -> None:
+        dest = os.path.join(self.tmp_dir, "no_length.bin")
+        download_file(f"{self.base_url}/no-length", dest, progress=True)
+        self.assertEqual(Path(dest).read_bytes(), self.PAYLOAD)
+
+    def test_download_http_status_error_leaves_no_file(self) -> None:
+        dest = os.path.join(self.tmp_dir, "missing.bin")
+        with self.assertRaises(httpx.HTTPStatusError):
+            download_file(f"{self.base_url}/error", dest, progress=False)
+        self.assertFalse(os.path.exists(dest))
+        self.assertEqual(os.listdir(self.tmp_dir), [])
+
+    def test_download_http_mid_stream_error_cleans_up_part_file(self) -> None:
+        dest = os.path.join(self.tmp_dir, "partial.bin")
+
+        class _FailingResponse:
+            headers: dict[str, str] = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb) -> None:
+                return None
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def iter_bytes(self, chunk_size: int = 65536):
+                yield b"partial-data"
+                raise RuntimeError("connection dropped")
+
+        with patch("datatrove.io.httpx.stream", return_value=_FailingResponse()):
+            with self.assertRaisesRegex(RuntimeError, "connection dropped"):
+                download_file("https://example.invalid/file.bin", dest, progress=False)
+
+        self.assertFalse(os.path.exists(dest))
+        self.assertEqual(os.listdir(self.tmp_dir), [])
+
+    def test_download_non_http_uses_fsspec(self) -> None:
+        src = os.path.join(self.tmp_dir, "src.bin")
+        dest = os.path.join(self.tmp_dir, "dest.bin")
+        Path(src).write_bytes(b"local-bytes")
+        download_file(src, dest, progress=False)
+        self.assertEqual(Path(dest).read_bytes(), b"local-bytes")
 
 
 if __name__ == "__main__":
