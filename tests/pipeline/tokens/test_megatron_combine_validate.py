@@ -1463,3 +1463,56 @@ class TestLinkSingleSourceConfig(_PipelineBase):
 
         self.assertFalse(merger().link_single_source)
         self.assertTrue(merger(link_single_source=True).link_single_source)
+
+
+@require_sentencepiece
+@require_pyarrow
+@require_yaml
+class TestExampleScript(_PipelineBase):
+    """examples/megatron_tokenize/tokenize_megatron.py (the blocks wired by hand) gives the same files as the YAML run."""
+
+    def test_same_output_as_the_yaml_pipeline(self):
+        import subprocess
+        import sys
+
+        from datatrove.pipeline.tokens.megatron_config import main
+
+        script = os.path.join(
+            os.path.dirname(__file__), "..", "..", "..", "examples", "megatron_tokenize", "tokenize_megatron.py"
+        )
+        import sentencepiece as spm
+
+        vocab = spm.SentencePieceProcessor(model_file=self.model).get_piece_size()
+        args = ["--executor", "local", "--input", self.p("in"), "--tokenizer", self.model, "--vocab-size", str(vocab)]
+        args += ["--tasks", "3", "--workers", "1", "--shard-size", "300B", "--combine-target-size", "1KB"]
+        out = subprocess.run(
+            [sys.executable, script, *args, "--idxbin", self.p("script", "topic"), "--parquet", self.p("script_pq")],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        with open(self.p("script", "topic", "pipeline_summary.json")) as f:
+            summary = json.load(f)
+        self.assertTrue(summary["passed"], summary["checks"])
+        self.assertEqual(summary["checks"]["documents"], {"tokenised": 57, "combined": 57, "ok": True})
+
+        self.assertEqual(main(["--config", self.config(tokenizer={"vocab_size": vocab})]), 0)  # same settings, YAML
+
+        def data_files(root: str) -> dict:
+            return {
+                os.path.relpath(os.path.join(d, f), root): open(os.path.join(d, f), "rb").read()
+                for d, _, files in os.walk(root)
+                for f in files
+                if f.endswith((".bin", ".idx", ".parquet", ".uuids.txt")) and "_datatrove_logs" not in d
+            }
+
+        for script_dir, yaml_dir in (
+            (self.p("script", "topic"), self.p("idx", "topic")),
+            (self.p("script", "topic_combined"), self.p("idx", "topic_combined")),
+            (self.p("script_pq"), self.p("pq", "topic")),
+        ):
+            with self.subTest(folder=os.path.basename(yaml_dir)):
+                script_files, yaml_files = data_files(script_dir), data_files(yaml_dir)
+                self.assertTrue(yaml_files)
+                self.assertEqual(sorted(script_files), sorted(yaml_files))
+                self.assertEqual(script_files, yaml_files)

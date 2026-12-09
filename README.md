@@ -600,6 +600,10 @@ Options worth knowing:
 - Re-running the same command resumes: finished tasks are skipped. Keep `run.tasks` the same between runs, and use a
   new `output.idxbin` (or delete the old one) when the settings change.
 
+The same pipeline written with the blocks directly (one executor per stage, like the other examples):
+[tokenize_megatron.py](examples/megatron_tokenize/tokenize_megatron.py); edit the settings at its top and run it with
+`python examples/megatron_tokenize/tokenize_megatron.py`. It gives the same files as the YAML run.
+
 The steps can also be run on their own:
 ```bash
 # check the tokenizer output against its parquet and input
