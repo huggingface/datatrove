@@ -101,7 +101,7 @@ ray = [
 tokenization = [
   # MegatronTokenizer: SentencePiece .model or HF tokenizer.json -> Megatron .bin/.idx (+ tokenized parquet)
   "sentencepiece==0.2.1",  # pinned: 0.2.2 splits ~0.7% of EKA documents differently
-  "tokenizers==0.23.3",  # pinned: the HF backend's ids were validated with this version
+  "tokenizers>=0.22.2,<0.24",  # 0.22.2 and 0.23.3 give identical ids for the HF backend (validated)
   "pyarrow",
   "pyyaml",
 ]

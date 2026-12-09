@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.10.0"
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
@@ -1408,6 +1408,7 @@ all = [
     { name = "ruff" },
     { name = "s3fs", version = "2025.9.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
     { name = "s3fs", version = "2026.2.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14'" },
+    { name = "sentencepiece" },
     { name = "sglang" },
     { name = "spacy", extra = ["ja"] },
     { name = "stanza" },
@@ -1472,6 +1473,7 @@ dev = [
     { name = "ruff" },
     { name = "s3fs", version = "2025.9.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
     { name = "s3fs", version = "2026.2.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14'" },
+    { name = "sentencepiece" },
     { name = "sglang" },
     { name = "spacy", extra = ["ja"] },
     { name = "stanza" },
@@ -1594,6 +1596,7 @@ testing = [
     { name = "rich" },
     { name = "s3fs", version = "2025.9.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
     { name = "s3fs", version = "2026.2.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14'" },
+    { name = "sentencepiece" },
     { name = "sglang" },
     { name = "spacy", extra = ["ja"] },
     { name = "stanza" },
@@ -1607,6 +1610,12 @@ testing = [
     { name = "warcio" },
     { name = "xxhash" },
     { name = "zstandard" },
+]
+tokenization = [
+    { name = "pyarrow" },
+    { name = "pyyaml" },
+    { name = "sentencepiece" },
+    { name = "tokenizers" },
 ]
 
 [package.metadata]
@@ -1628,6 +1637,7 @@ requires-dist = [
     { name = "datatrove", extras = ["ray"], marker = "extra == 'testing'" },
     { name = "datatrove", extras = ["s3"], marker = "extra == 'testing'" },
     { name = "datatrove", extras = ["testing"], marker = "extra == 'all'" },
+    { name = "datatrove", extras = ["tokenization"], marker = "extra == 'testing'" },
     { name = "dill", specifier = ">=0.3.0" },
     { name = "fasteners", marker = "extra == 'processing'" },
     { name = "fasttext-numpy2-wheel", marker = "extra == 'processing'" },
@@ -1656,6 +1666,7 @@ requires-dist = [
     { name = "pandas", marker = "extra == 'inference'" },
     { name = "pyahocorasick", marker = "extra == 'processing'" },
     { name = "pyarrow", marker = "extra == 'io'" },
+    { name = "pyarrow", marker = "extra == 'tokenization'" },
     { name = "pyidaungsu-numpy2", marker = "extra == 'multilingual'" },
     { name = "pytest", marker = "extra == 'testing'" },
     { name = "pytest-rerunfailures", marker = "extra == 'testing'" },
@@ -1665,17 +1676,20 @@ requires-dist = [
     { name = "python-magic", marker = "extra == 'io'" },
     { name = "pyvi", marker = "extra == 'multilingual'" },
     { name = "pyyaml", marker = "extra == 'inference'" },
+    { name = "pyyaml", marker = "extra == 'tokenization'" },
     { name = "ray", extras = ["default"], marker = "extra == 'ray'" },
     { name = "regex", marker = "extra == 'processing'" },
     { name = "rich", marker = "extra == 'cli'" },
     { name = "ruff", marker = "extra == 'quality'", specifier = ">=0.1.5" },
     { name = "s3fs", marker = "extra == 's3'", specifier = ">=2023.12.2" },
+    { name = "sentencepiece", marker = "extra == 'tokenization'", specifier = "==0.2.1" },
     { name = "sglang", marker = "extra == 'inference'" },
     { name = "spacy", extras = ["ja"], marker = "extra == 'multilingual'", specifier = ">=3.8" },
     { name = "stanza", marker = "extra == 'multilingual'" },
     { name = "tensorflow", marker = "extra == 'multilingual'", specifier = ">=2.16" },
     { name = "tldextract", marker = "extra == 'processing'" },
     { name = "tokenizers", marker = "extra == 'processing'" },
+    { name = "tokenizers", marker = "extra == 'tokenization'", specifier = ">=0.22.2,<0.24" },
     { name = "tqdm" },
     { name = "trafilatura", marker = "extra == 'processing'", specifier = ">=1.8.0,<1.12.0" },
     { name = "typer", marker = "extra == 'inference'" },
@@ -1685,7 +1699,7 @@ requires-dist = [
     { name = "xxhash", marker = "extra == 'processing'", specifier = "<4" },
     { name = "zstandard", marker = "extra == 'io'" },
 ]
-provides-extras = ["cli", "io", "s3", "processing", "decont", "multilingual", "inference", "ray", "quality", "testing", "all", "dev"]
+provides-extras = ["cli", "io", "s3", "processing", "decont", "multilingual", "inference", "ray", "tokenization", "quality", "testing", "all", "dev"]
 
 [[package]]
 name = "dateparser"
@@ -5138,8 +5152,8 @@ name = "nvidia-cutlass-dsl-libs-base"
 version = "4.4.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "cuda-python", version = "12.9.4", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and sys_platform == 'emscripten') or (python_full_version < '3.11' and sys_platform == 'win32') or (sys_platform != 'emscripten' and sys_platform != 'win32')" },
-    { name = "cuda-python", version = "13.2.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.11' and sys_platform == 'emscripten') or (python_full_version >= '3.11' and sys_platform == 'win32')" },
+    { name = "cuda-python", version = "12.9.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11' or (sys_platform != 'emscripten' and sys_platform != 'win32')" },
+    { name = "cuda-python", version = "13.2.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11' and (sys_platform == 'emscripten' or sys_platform == 'win32')" },
     { name = "numpy" },
     { name = "typing-extensions" },
 ]
