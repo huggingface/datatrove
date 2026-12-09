@@ -777,3 +777,71 @@ class TestVerifierChunks(_TmpDirTest):
         result = self.verify()
         self.assertFalse(result["checks"]["parquet_matches_bin"]["ok"])
         self.assertTrue(any("doc 6005: no parquet row left" in p for p in result["problems"]), result["problems"])
+
+
+@require_pyarrow
+class TestParquetWriterBytes(unittest.TestCase):
+    """The tokenized parquet built from numpy must be byte-identical to the one built from Python lists."""
+
+    def write_both(self, rows: list[tuple[str, list[int]]], rows_per_file: int, row_group: int) -> tuple[dict, dict]:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        from datatrove.io import get_datafolder
+
+        new_dir, old_dir = tempfile.mkdtemp(), tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, new_dir)
+        self.addCleanup(shutil.rmtree, old_dir)
+        writer = _ParquetBucketWriter(get_datafolder(new_dir), 0, rows_per_file, row_group)
+        for uuid, tokens in rows:
+            writer.write(uuid, tokens)
+        writer.close()
+        # the previous implementation: one pa.table from Python lists per row group, same file/row-group split
+        schema = pa.schema([("uuid", pa.string()), ("tokens", pa.list_(pa.int64())), ("num_tokens", pa.int64())])
+        for part, name in enumerate(sorted(os.listdir(new_dir))):
+            meta = pq.ParquetFile(os.path.join(new_dir, name)).metadata
+            groups = [meta.row_group(i).num_rows for i in range(meta.num_row_groups)]
+            start = sum(
+                pq.ParquetFile(os.path.join(new_dir, n)).metadata.num_rows for n in sorted(os.listdir(new_dir))[:part]
+            )
+            with pq.ParquetWriter(os.path.join(old_dir, name), schema, compression="zstd") as w:
+                for g in groups:
+                    chunk = rows[start : start + g]
+                    start += g
+                    table = pa.table(
+                        {
+                            "uuid": [u for u, _ in chunk],
+                            "tokens": [t for _, t in chunk],
+                            "num_tokens": [len(t) for _, t in chunk],
+                        },
+                        schema=schema,
+                    )
+                    w.write_table(table, row_group_size=row_group)
+
+        def read(d):
+            return {n: open(os.path.join(d, n), "rb").read() for n in sorted(os.listdir(d))}
+
+        return read(new_dir), read(old_dir)
+
+    def test_bytes_identical(self):
+        rng = np.random.default_rng(5)
+        rows = [(f"u{i}", rng.integers(0, 256000, rng.integers(1, 60)).tolist()) for i in range(2500)]
+        for rows_per_file, row_group in ((10000, 2048), (700, 256), (1000, 1000), (3, 2)):
+            with self.subTest(rows_per_file=rows_per_file, row_group=row_group):
+                new, old = self.write_both(rows, rows_per_file, row_group)
+                self.assertEqual(list(new), list(old))
+                self.assertEqual(new, old)
+
+    def test_lists_and_arrays_give_the_same_file(self):
+        rows = [(f"u{i}", [1, 2, 3, i]) for i in range(10)]
+        a, _ = self.write_both(rows, 100, 4)
+        b, _ = self.write_both([(u, np.array(t, dtype=np.int32)) for u, t in rows], 100, 4)
+        self.assertEqual(a, b)
+
+    def test_huge_row_group_falls_back_to_lists(self):
+        from unittest import mock
+
+        rows = [(f"u{i}", list(range(i, i + 50))) for i in range(30)]
+        with mock.patch("datatrove.pipeline.tokens.megatron_tokenizer._MAX_LIST_OFFSET", 100):
+            new, old = self.write_both(rows, 1000, 1000)
+        self.assertEqual(new, old)

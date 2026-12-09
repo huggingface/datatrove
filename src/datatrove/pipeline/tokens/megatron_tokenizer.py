@@ -257,6 +257,8 @@ _SIZE_UNITS = {
 }
 _SIZE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([a-zA-Z]*)")
 
+_MAX_LIST_OFFSET = np.iinfo(np.int32).max  # largest token count of one parquet row group built from numpy
+
 EMPTY_TEXT_FLAG = "_empty_text"
 """Metadata flag set by `EmptyTextAdapter` on rows whose text is empty or missing (they are skipped and counted)."""
 
@@ -455,7 +457,7 @@ class _ParquetBucketWriter:
         self.part = 0
         self.file = self.writer = None
         self.rows_in_file = 0
-        self.buffer: list[tuple[str, list[int]]] = []
+        self.buffer: list[tuple[str, np.ndarray]] = []
         self.rows = 0
         self.files: list[str] = []
 
@@ -474,11 +476,7 @@ class _ParquetBucketWriter:
             return
         if self.writer is None:
             self._open()
-        uuids, tokens = zip(*self.buffer)
-        table = self.pa.table(
-            {"uuid": list(uuids), "tokens": list(tokens), "num_tokens": [len(t) for t in tokens]}, schema=self.schema
-        )
-        self.writer.write_table(table, row_group_size=self.row_group_size)
+        self.writer.write_table(self._table(), row_group_size=self.row_group_size)
         self.rows_in_file += len(self.buffer)
         self.buffer = []
         if self.rows_in_file >= self.rows_per_file:
@@ -491,9 +489,25 @@ class _ParquetBucketWriter:
         self.file = self.writer = None
         self.rows_in_file = 0  # the next file starts empty (otherwise its first row becomes its own row group)
 
-    def write(self, uuid: str, tokens: list[int]) -> None:
+    def _table(self):
+        """The buffered rows as an Arrow table, built from numpy (values + offsets) instead of Python lists."""
+        pa = self.pa
+        uuids = [uuid for uuid, _ in self.buffer]
+        arrays = [tokens for _, tokens in self.buffer]
+        lengths = np.fromiter((len(a) for a in arrays), np.int64, len(arrays))
+        offsets = np.concatenate(([0], np.cumsum(lengths)))
+        if offsets[-1] > _MAX_LIST_OFFSET:  # beyond 32-bit list offsets: let Arrow build it from lists
+            return pa.table(
+                {"uuid": uuids, "tokens": [a.tolist() for a in arrays], "num_tokens": lengths.tolist()},
+                schema=self.schema,
+            )
+        values = np.concatenate(arrays).astype(np.int64, copy=False) if arrays else np.zeros(0, np.int64)
+        tokens = pa.ListArray.from_arrays(pa.array(offsets.astype(np.int32)), pa.array(values))
+        return pa.Table.from_arrays([pa.array(uuids, pa.string()), tokens, pa.array(lengths)], schema=self.schema)
+
+    def write(self, uuid: str, tokens: np.ndarray | list[int]) -> None:
         """Buffer one row; flush a row group when it is full or the current file has no room left."""
-        self.buffer.append((uuid, tokens))
+        self.buffer.append((uuid, np.asarray(tokens, dtype=np.int64)))
         self.rows += 1
         room = self.rows_per_file - self.rows_in_file
         if len(self.buffer) >= min(self.row_group_size, room):
@@ -744,6 +758,7 @@ class MegatronTokenizer(PipelineStep):
                         b["documents_skipped"] += 1
                         self.stat_update("documents_skipped")
                         continue
+                    ids = np.asarray(ids, dtype=np.int64)  # converted once, used for the parquet and the .bin
                     if b["parquet"] is not None:
                         b["parquet"].write(doc.id, ids)  # tokenized parquet: no BOS/EOS
                     doc_bytes = num_tokens * token_size
@@ -756,7 +771,7 @@ class MegatronTokenizer(PipelineStep):
                     ):
                         close_shard(b)  # roll over between documents, never inside one
                         open_shard(b)
-                    b["file"].write([self.bos_id, *ids, self.eos_id])
+                    b["file"].write(np.concatenate(([self.bos_id], ids, [self.eos_id])))
                     b["shard_bytes"] += doc_bytes
                     if b["uuids"] is not None:
                         b["uuids"].write(f"{doc.id}\n")
