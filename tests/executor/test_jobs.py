@@ -1152,10 +1152,13 @@ class TestJobsExecutor(unittest.TestCase):
             token="hf_submit",
             secrets={"HF_TOKEN": "hf_worker"},
             job_name="stage_explicit",
+            poll_interval=0,
         )
         with _no_local_login(), patch("huggingface_hub.run_uv_job", fake_run):
-            with self.assertRaisesRegex(ValueError, "stage_explicit.*HF_TOKEN"):
+            with self.assertRaisesRegex(ValueError, "stage_explicit.*HF_TOKEN") as cm1:
                 explicit.run()
+        self.assertNotIn("hf_submit", str(cm1.exception))
+        self.assertNotIn("hf_worker", str(cm1.exception))
 
         from_login = JobsPipelineExecutor(
             pipeline=[_EmitBlock()],
@@ -1165,10 +1168,29 @@ class TestJobsExecutor(unittest.TestCase):
             job_name="stage_login",
         )
         with patch("huggingface_hub.get_token", lambda: "hf_login"), patch("huggingface_hub.run_uv_job", fake_run):
-            with self.assertRaisesRegex(ValueError, "stage_login.*HF_TOKEN"):
+            with self.assertRaisesRegex(ValueError, "stage_login.*HF_TOKEN") as cm2:
                 from_login.run()
+        self.assertNotIn("hf_login", str(cm2.exception))
+        self.assertNotIn("hf_worker", str(cm2.exception))
 
         self.assertEqual(submitted, [])
+
+        # launch_job() keeps v0.10.1 behavior: token= calls the Hub API while secrets['HF_TOKEN'] overrides worker env
+        fake_run_local, fake_inspect_local, _ = _make_fake_jobs(explicit)
+        seen_calls: list[tuple[str | None, str | None]] = []
+
+        def recording_run(*args, token=None, secrets=None, **kwargs):
+            seen_calls.append((token, (secrets or {}).get("HF_TOKEN")))
+            return fake_run_local(*args, token=token, secrets=secrets, **kwargs)
+
+        with (
+            _no_local_login(),
+            patch("huggingface_hub.run_uv_job", side_effect=recording_run),
+            patch("huggingface_hub.inspect_job", side_effect=fake_inspect_local),
+            patch("huggingface_hub.list_jobs", _fake_list_jobs()),
+        ):
+            self.assertTrue(explicit.launch_job())
+        self.assertEqual(seen_calls, [("hf_submit", "hf_worker")])
 
     def test_chain_accepts_a_token_on_the_launched_stage_only_without_a_login(self):
         """A stage with no token= and no local login has no second token: it uses the coordinator's."""
@@ -1581,6 +1603,30 @@ class TestJobsExecutor(unittest.TestCase):
             executor.launch_job()
         self.assertEqual(inspect_calls["count"], 1)
 
+        # Programming TypeError raised inside inspect_job itself also propagates immediately
+        log_dir_type = get_datafolder("memory://jobs-v011/inspect-type-error")
+        executor_type = JobsPipelineExecutor(
+            pipeline=[_EmitBlock()],
+            tasks=1,
+            logging_dir=log_dir_type,
+            token="hf_faketoken",
+            poll_interval=0,
+        )
+        fake_run_type, _, _ = _make_fake_jobs(executor_type)
+        type_calls = {"count": 0}
+
+        def raise_type_error(*, job_id, **kwargs):
+            type_calls["count"] += 1
+            raise TypeError("unexpected kwarg")
+
+        with (
+            patch("huggingface_hub.run_uv_job", side_effect=fake_run_type),
+            patch("huggingface_hub.inspect_job", side_effect=raise_type_error),
+            self.assertRaises(TypeError),
+        ):
+            executor_type.launch_job()
+        self.assertEqual(type_calls["count"], 1)
+
     def test_inspect_job_consecutive_failure_cap_and_reset(self):
         """Repeated transient inspect_job errors abort at the cap, while a successful poll resets the streak."""
         from types import SimpleNamespace
@@ -1645,6 +1691,33 @@ class TestJobsExecutor(unittest.TestCase):
         ):
             executor2.launch_job()
         self.assertEqual(inspect_calls["count"], 3)
+
+        # Counters are tracked per job_id: 2 failures each across 2 concurrent Jobs (4 total) still recovers under cap=3
+        log_dir3 = get_datafolder("memory://jobs-v011/inspect-cap-per-job")
+        executor3 = JobsPipelineExecutor(
+            pipeline=[_EmitBlock()],
+            tasks=2,
+            logging_dir=log_dir3,
+            token="hf_faketoken",
+            poll_interval=0,
+        )
+        fake_run3, fake_inspect3, _ = _make_fake_jobs(executor3)
+        per_job_calls: dict[str, int] = {}
+
+        def two_blips_per_job(*, job_id, **kwargs):
+            per_job_calls[job_id] = per_job_calls.get(job_id, 0) + 1
+            if per_job_calls[job_id] <= 2:
+                raise ConnectionError(f"blip {per_job_calls[job_id]} on {job_id}")
+            return fake_inspect3(job_id=job_id, **kwargs)
+
+        with (
+            patch("datatrove.executor.jobs._MAX_INSPECT_FAILURES", 3),
+            patch("huggingface_hub.run_uv_job", side_effect=fake_run3) as mock_run3,
+            patch("huggingface_hub.inspect_job", side_effect=two_blips_per_job),
+        ):
+            self.assertTrue(executor3.launch_job())
+        self.assertEqual(mock_run3.call_count, 2)
+        self.assertEqual(set(per_job_calls.values()), {3})
 
     def test_chain_with_duplicate_logging_dir_is_rejected(self):
         """Stages sharing a logging_dir collide on completions/ and labels, silently skipping downstream work."""

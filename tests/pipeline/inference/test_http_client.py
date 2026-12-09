@@ -6,6 +6,7 @@ import pytest
 
 from datatrove.pipeline.inference.run_inference import InferenceConfig
 from datatrove.pipeline.inference.servers.base import InferenceServer
+from datatrove.pipeline.inference.types import ServerError
 
 
 class _LocalServer(InferenceServer):
@@ -197,14 +198,19 @@ def test_cleanup_closes_session_even_if_it_fails():
 
 
 def test_inference_server_checks_aiohttp_dependency_on_init(monkeypatch):
-    """InferenceServer must fail immediately on init if aiohttp is missing instead of hanging in _wait_until_ready."""
+    """InferenceServer must fail immediately on init if aiohttp is missing, even when a subclass sets its own deps."""
     from datatrove.utils import _import_utils
 
-    monkeypatch.setattr(_import_utils, "_is_package_available", lambda pkg: False if pkg == "aiohttp" else True)
+    class _SubclassWithOwnDep(_LocalServer):
+        _requires_dependencies = ["custom_dep"]
+
+    monkeypatch.setattr(_import_utils, "_is_package_available", lambda pkg: pkg != "aiohttp")
 
     async def run():
         with pytest.raises(ImportError, match="aiohttp"):
             _LocalServer(_config(), port=1)
+        with pytest.raises(ImportError, match="aiohttp"):
+            _SubclassWithOwnDep(_config(), port=1)
 
     asyncio.run(run())
 
@@ -243,8 +249,36 @@ def test_bg_start_server_does_not_retry_import_error():
         assert start_calls == 1
         assert server._server_ready.done()
         exc = server._server_ready.exception()
-        assert exc is not None
+        assert isinstance(exc, ServerError)
+        assert isinstance(exc.error, ModuleNotFoundError)
         assert "aiohttp" in str(exc)
         assert server._server_monitoring_task is None
+
+    asyncio.run(run())
+
+
+def test_bg_start_server_cleanup_error_does_not_mask_startup_error():
+    """An exception inside server_cleanup() during startup abort must not escape bg_start_server or mask ServerError."""
+
+    class _BrokenCleanupServer(_LocalServer):
+        started = False
+
+        async def start_server(self) -> None:
+            self.started = True
+            raise ModuleNotFoundError("No module named 'vllm'")
+
+        async def server_cleanup(self) -> None:
+            if self.started:
+                raise ModuleNotFoundError("No module named 'ray'")
+
+    async def run():
+        server = _BrokenCleanupServer(_config(server_start_max_retries=1), port=1)
+        # Must not raise the cleanup ModuleNotFoundError out of bg_start_server()
+        await asyncio.wait_for(server.bg_start_server(), timeout=2.0)
+        assert server._server_ready.done()
+        exc = server._server_ready.exception()
+        assert isinstance(exc, ServerError)
+        assert isinstance(exc.error, ModuleNotFoundError)
+        assert "vllm" in str(exc)
 
     asyncio.run(run())

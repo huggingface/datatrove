@@ -5,6 +5,7 @@ import os
 import random
 import socket
 from abc import ABC, abstractmethod
+from itertools import chain
 from typing import TYPE_CHECKING
 
 from loguru import logger
@@ -107,8 +108,11 @@ class InferenceServer(ABC):
             rank: The rank/ID of this server instance, used for port selection
                 and logging.
         """
-        if self._requires_dependencies:
-            check_required_dependencies(self.__class__.__name__, self._requires_dependencies)
+        required_dependencies = list(
+            chain.from_iterable(t.__dict__.get("_requires_dependencies", []) for t in type(self).mro())
+        )
+        if required_dependencies:
+            check_required_dependencies(self.__class__.__name__, required_dependencies)
         self.config = config
 
         # Server state - using Future instead
@@ -449,6 +453,8 @@ class InferenceServer(ABC):
             except Exception as e:
                 try:
                     await self.server_cleanup()
+                except Exception as cleanup_err:
+                    logger.warning(f"Cleanup after {self.__class__.__name__} startup failure failed: {cleanup_err!r}")
                 finally:
                     if not self._server_ready.done():
                         self._server_ready.set_exception(ServerError(e))

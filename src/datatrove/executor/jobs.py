@@ -586,7 +586,8 @@ class JobsPipelineExecutor(PipelineExecutor):
             if token and "HF_TOKEN" in stage_secrets and stage_secrets["HF_TOKEN"] != token:
                 raise ValueError(
                     f"Stage {stage.job_name!r} passes a different HF_TOKEN in secrets= than token= (or the local "
-                    "login): the coordinator Job has only one HF_TOKEN. Pass token=... instead, or use launch_job()."
+                    "login): the coordinator Job has only one HF_TOKEN. Use one token via token=... (without a "
+                    "different HF_TOKEN in secrets=), or use launch_job()."
                 )
             if token and "HF_TOKEN" not in stage_secrets:
                 stage_secrets["HF_TOKEN"] = token
@@ -860,6 +861,11 @@ class JobsPipelineExecutor(PipelineExecutor):
                         raise
                     inspect_failures[job_id] = inspect_failures.get(job_id, 0) + 1
                     if inspect_failures[job_id] >= _MAX_INSPECT_FAILURES:
+                        logger.error(
+                            f"Could not inspect Job {job_id} (array index {running[job_id]}) "
+                            f"{_MAX_INSPECT_FAILURES} times in a row ({e!r}); aborting supervision. "
+                            f"Worker Job(s) may still be running: {', '.join(running)}."
+                        )
                         raise
                     logger.warning(
                         f"Could not inspect Job {job_id} (array index {running[job_id]}) "
