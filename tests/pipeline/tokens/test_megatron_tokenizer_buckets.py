@@ -721,3 +721,59 @@ class TestExampleConfig(unittest.TestCase):
         )
         self.assertEqual([e.cpus_per_task for e in executors], [8, 4, 4, 4, 1])
         self.assertIs(executors[1].depends, executors[0])
+
+
+@require_sentencepiece
+@require_pyarrow
+class TestVerifierChunks(_TmpDirTest):
+    """The verifier checks whole chunks of documents at once and falls back to per-document checks only for a chunk
+    that has a problem: results must be exact also past the first chunk and where parquet files end mid-chunk."""
+
+    N = 9000  # > 2 chunks of 4096 documents in one shard
+
+    def setUp(self):
+        super().setUp()
+        rows = [(f"d{i}", ["the quick fox", "data model", "भारत एक देश"][i % 3], "high") for i in range(self.N)]
+        self.run_step(docs=_docs(rows), target_shard_size=0, parquet_rows_per_file=3000)  # parquet ends mid-chunk
+        self.prefix = os.path.join(self.tmp, "idx", "high", "00000_0000")
+
+    def test_clean_large_shard(self):
+        result = self.verify()
+        self.assertTrue(result["passed"], result["problems"])
+        self.assertEqual(result["checks"]["bos_eos"]["documents_checked"], self.N)
+
+    def test_problem_in_a_later_chunk_is_reported_at_its_document(self):
+        seqs, _ = _read_shard(self.prefix)
+        tokens = np.fromfile(self.prefix + ".bin", dtype=np.uint16)
+        start = sum(len(s) for s in seqs[:5000])
+        tokens[start] = 9  # document 5000 (third chunk) loses its BOS
+        tokens.tofile(self.prefix + ".bin")
+        result = self.verify()
+        self.assertEqual(result["checks"]["bos_eos"]["failures"], 1)
+        self.assertTrue(result["checks"]["parquet_matches_bin"]["ok"])  # the parquet holds the tokens without BOS/EOS
+        self.assertTrue(any("doc 5000: BOS/EOS wrong" in p for p in result["problems"]), result["problems"])
+        self.assertEqual(result["checks"]["bos_eos"]["documents_checked"], self.N)
+
+    def test_parquet_row_change_in_second_file(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = os.path.join(self.tmp, "pq", "high", "tokenized_00000_0001.parquet")
+        table = pq.read_table(path)
+        tokens = table["tokens"].to_pylist()
+        tokens[10] = tokens[10][:-1] + [tokens[10][-1] + 1]
+        pq.write_table(table.set_column(1, "tokens", pa.array(tokens, pa.list_(pa.int64()))), path)
+        result = self.verify()
+        self.assertEqual(result["checks"]["parquet_matches_bin"]["failures"], 1)
+        self.assertTrue(
+            any("doc 3010: .bin != [BOS]+parquet+[EOS]" in p for p in result["problems"]), result["problems"]
+        )
+
+    def test_parquet_rows_run_out_mid_chunk(self):
+        import pyarrow.parquet as pq
+
+        path = os.path.join(self.tmp, "pq", "high", "tokenized_00000_0002.parquet")
+        pq.write_table(pq.read_table(path).slice(0, 5), path)  # rows 6005.. are gone
+        result = self.verify()
+        self.assertFalse(result["checks"]["parquet_matches_bin"]["ok"])
+        self.assertTrue(any("doc 6005: no parquet row left" in p for p in result["problems"]), result["problems"])

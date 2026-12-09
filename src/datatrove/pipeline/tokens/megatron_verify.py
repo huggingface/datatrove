@@ -89,13 +89,118 @@ def iter_bin_documents(folder: DataFolder, prefix: str, lengths: np.ndarray, tok
                 yield data[begin:end]
 
 
-def _iter_parquet_rows(folder: DataFolder, files: Iterable[str]) -> Iterator[tuple[str, list[int], int]]:
-    import pyarrow.parquet as pq
+def iter_bin_chunks(
+    folder: DataFolder, prefix: str, lengths: np.ndarray, token_size: int
+) -> Iterator[tuple[int, np.ndarray, np.ndarray]]:
+    """Yield ``(index of the first document, document lengths, tokens)`` for consecutive chunks of documents of a
+    ``.bin`` file, read sequentially (`iter_bin_documents`, a chunk at a time)."""
+    dtype = np.int32 if token_size == 4 else np.uint16
+    with folder.open(f"{prefix}.bin", "rb") as f:
+        for start in range(0, len(lengths), _READ_CHUNK_DOCS):
+            chunk = lengths[start : start + _READ_CHUNK_DOCS].astype(np.int64)
+            yield start, chunk, np.frombuffer(f.read(int(chunk.sum()) * token_size), dtype=dtype)
 
-    for name in files:
-        with folder.open(name, "rb") as f:
-            for batch in pq.ParquetFile(f).iter_batches(batch_size=2048, columns=["uuid", "tokens", "num_tokens"]):
-                yield from zip(*(batch.column(c).to_pylist() for c in ("uuid", "tokens", "num_tokens")))
+
+class _ParquetCursor:
+    """The rows of a bucket's tokenized parquet files, in order, taken ``n`` at a time as numpy arrays."""
+
+    def __init__(self, folder: DataFolder, files: Iterable[str]):
+        self._batches = self._read(folder, list(files))
+        self._batch: tuple | None = None
+        self._pos = 0
+
+    @staticmethod
+    def _read(folder: DataFolder, files: list[str]) -> Iterator[tuple]:
+        import pyarrow.parquet as pq
+
+        for name in files:
+            with folder.open(name, "rb") as f:
+                for batch in pq.ParquetFile(f).iter_batches(
+                    batch_size=_READ_CHUNK_DOCS, columns=["uuid", "tokens", "num_tokens"]
+                ):
+                    tokens = batch.column("tokens")
+                    offsets = tokens.offsets.to_numpy().astype(np.int64)
+                    values = tokens.values.to_numpy(zero_copy_only=False)
+                    num_tokens = batch.column("num_tokens").to_numpy(zero_copy_only=False)
+                    yield batch.column("uuid").to_pylist(), offsets, values, num_tokens
+
+    def _next_batch(self) -> bool:
+        self._batch, self._pos = next(self._batches, None), 0
+        return self._batch is not None
+
+    def take(self, n: int) -> tuple[list[str], np.ndarray, np.ndarray, np.ndarray]:
+        """Up to ``n`` rows: ``(uuids, row sizes, all tokens concatenated, num_tokens column)``."""
+        uuids: list[str] = []
+        sizes, values, num_tokens = [], [], []
+        while n > 0:
+            if self._batch is None or self._pos >= len(self._batch[0]):
+                if not self._next_batch():
+                    break
+            batch_uuids, offsets, batch_values, batch_num = self._batch
+            k = min(n, len(batch_uuids) - self._pos)
+            o = offsets[self._pos : self._pos + k + 1]
+            uuids += batch_uuids[self._pos : self._pos + k]
+            sizes.append(np.diff(o))
+            values.append(batch_values[o[0] : o[-1]])
+            num_tokens.append(batch_num[self._pos : self._pos + k])
+            self._pos += k
+            n -= k
+        empty = np.zeros(0, np.int64)
+        return (
+            uuids,
+            np.concatenate(sizes) if sizes else empty,
+            np.concatenate(values) if values else empty,
+            np.concatenate(num_tokens) if num_tokens else empty,
+        )
+
+    def has_more(self) -> bool:
+        """Whether rows are left."""
+        if self._batch is not None and self._pos < len(self._batch[0]):
+            return True
+        return self._next_batch()
+
+
+def _chunk_is_clean(
+    data: np.ndarray,
+    lengths: np.ndarray,
+    bos: int,
+    eos: int,
+    vocab_size: int,
+    forbidden: np.ndarray,
+    keys: list[int] | None,
+    seen_uuids: set[int],
+    rows: tuple | None,
+    chunk_uuids: list[str] | None,
+) -> bool:
+    """True when every document of a chunk passes every per-document check of `verify_megatron_output` (checked on
+    the whole chunk at once). False means at least one may fail: the caller then checks it document by document."""
+    if (lengths < 3).any():
+        return False
+    ends = np.cumsum(lengths)
+    starts = ends - lengths
+    if not ((data[starts] == bos).all() and (data[ends - 1] == eos).all()):
+        return False
+    inner_mask = np.ones(len(data), dtype=bool)
+    inner_mask[starts] = False
+    inner_mask[ends - 1] = False
+    inner = data[inner_mask]
+    if (inner == bos).any() or (inner == eos).any():
+        return False
+    if len(data) and (int(data.min()) < 0 or int(data.max()) >= vocab_size):
+        return False
+    if forbidden.size and np.isin(inner, forbidden).any():
+        return False
+    if keys is not None and (len(set(keys)) != len(keys) or not seen_uuids.isdisjoint(keys)):
+        return False
+    if rows is not None:
+        row_uuids, sizes, values, num_tokens = rows
+        if len(row_uuids) != len(lengths) or not np.array_equal(num_tokens, sizes):
+            return False
+        if chunk_uuids is not None and row_uuids != chunk_uuids:
+            return False
+        if not np.array_equal(lengths - 2, sizes) or not np.array_equal(inner, values):
+            return False
+    return True
 
 
 def _count_input_rows(folder: DataFolder, glob_pattern: str) -> int:
@@ -173,9 +278,7 @@ def verify_megatron_output(
                 totals[key] += entry[key]
             bucket["shards"] += len(entry["shards"])
             totals["shards"] += len(entry["shards"])
-            parquet_rows = (
-                _iter_parquet_rows(pq_folder, entry.get("parquet_files", [])) if pq_folder is not None else None
-            )
+            cursor = _ParquetCursor(pq_folder, entry.get("parquet_files", [])) if pq_folder is not None else None
             shard_docs = shard_tokens = 0
             for prefix in entry["shards"]:
                 where = f"rank {manifest['rank']} {prefix}"
@@ -203,37 +306,71 @@ def verify_megatron_output(
                     checks["uuids"].fail(problems, f"{where}: missing .uuids.txt")
                 shard_docs += len(lengths)
                 shard_tokens += int(lengths.sum())
-                for i, seq in enumerate(iter_bin_documents(out, prefix, lengths, token_size)):
-                    documents_checked += 1
-                    doc_where = f"{where} doc {i}"
-                    inner = seq[1:-1]
-                    if len(seq) < 3 or seq[0] != bos or seq[-1] != eos or (inner == bos).any() or (inner == eos).any():
-                        checks["bos_eos"].fail(problems, f"{doc_where}: BOS/EOS wrong")
-                    if len(seq) and (int(seq.min()) < 0 or int(seq.max()) >= vocab_size):
-                        checks["token_range"].fail(problems, f"{doc_where}: id outside [0, {vocab_size})")
-                    if forbidden.size and np.isin(inner, forbidden).any():
-                        bad = sorted(set(inner[np.isin(inner, forbidden)].tolist()))[:5]
-                        checks["forbidden_ids"].fail(problems, f"{doc_where}: forbidden ids {bad}")
-                    uuid = uuids[i] if uuids is not None else None
-                    if uuid is not None:
-                        key = hash(uuid)
-                        if key in seen_uuids:
-                            checks["uuids"].fail(problems, f"{doc_where}: duplicate uuid {uuid}")
-                        seen_uuids.add(key)
-                    if parquet_rows is not None:
-                        row = next(parquet_rows, None)
-                        if row is None:
-                            checks["parquet_matches_bin"].fail(problems, f"{doc_where}: no parquet row left")
-                            parquet_rows = None
-                            continue
-                        row_uuid, tokens, num_tokens = row
-                        if num_tokens != len(tokens):
-                            checks["parquet_matches_bin"].fail(problems, f"{doc_where}: num_tokens != len(tokens)")
-                        if uuid is not None and row_uuid != uuid:
-                            checks["parquet_matches_bin"].fail(problems, f"{doc_where}: uuid {row_uuid} != {uuid}")
-                        if len(seq) != len(tokens) + 2 or not np.array_equal(seq[1:-1], tokens):
-                            checks["parquet_matches_bin"].fail(problems, f"{doc_where}: .bin != [BOS]+parquet+[EOS]")
-            if parquet_rows is not None and next(parquet_rows, None) is not None:
+                for first, chunk_lengths, data in iter_bin_chunks(out, prefix, lengths, token_size):
+                    n = len(chunk_lengths)
+                    chunk_uuids = uuids[first : first + n] if uuids is not None else None
+                    keys = [hash(u) for u in chunk_uuids] if chunk_uuids is not None else None
+                    rows = cursor.take(n) if cursor is not None else None
+                    if _chunk_is_clean(
+                        data, chunk_lengths, bos, eos, vocab_size, forbidden, keys, seen_uuids, rows, chunk_uuids
+                    ):  # fast path: the whole chunk passes
+                        documents_checked += n
+                        if keys is not None:
+                            seen_uuids.update(keys)
+                        continue
+                    # slow path: the original per-document checks, with the same messages in the same order
+                    row_iter = None
+                    if rows is not None:
+                        row_uuids, sizes, values, num_tokens = rows
+                        row_ends = np.cumsum(sizes)
+                        row_iter = iter(
+                            [
+                                (row_uuids[j], values[row_ends[j] - sizes[j] : row_ends[j]], int(num_tokens[j]))
+                                for j in range(len(row_uuids))
+                            ]
+                        )
+                    doc_ends = np.cumsum(chunk_lengths)
+                    for j in range(n):
+                        i = first + j
+                        seq = data[doc_ends[j] - chunk_lengths[j] : doc_ends[j]]
+                        documents_checked += 1
+                        doc_where = f"{where} doc {i}"
+                        inner = seq[1:-1]
+                        if (
+                            len(seq) < 3
+                            or seq[0] != bos
+                            or seq[-1] != eos
+                            or (inner == bos).any()
+                            or (inner == eos).any()
+                        ):
+                            checks["bos_eos"].fail(problems, f"{doc_where}: BOS/EOS wrong")
+                        if len(seq) and (int(seq.min()) < 0 or int(seq.max()) >= vocab_size):
+                            checks["token_range"].fail(problems, f"{doc_where}: id outside [0, {vocab_size})")
+                        if forbidden.size and np.isin(inner, forbidden).any():
+                            bad = sorted(set(inner[np.isin(inner, forbidden)].tolist()))[:5]
+                            checks["forbidden_ids"].fail(problems, f"{doc_where}: forbidden ids {bad}")
+                        uuid = chunk_uuids[j] if chunk_uuids is not None else None
+                        if uuid is not None:
+                            key = hash(uuid)
+                            if key in seen_uuids:
+                                checks["uuids"].fail(problems, f"{doc_where}: duplicate uuid {uuid}")
+                            seen_uuids.add(key)
+                        if row_iter is not None:
+                            row = next(row_iter, None)
+                            if row is None:
+                                checks["parquet_matches_bin"].fail(problems, f"{doc_where}: no parquet row left")
+                                row_iter = cursor = None
+                                continue
+                            row_uuid, tokens, num_tokens_j = row
+                            if num_tokens_j != len(tokens):
+                                checks["parquet_matches_bin"].fail(problems, f"{doc_where}: num_tokens != len(tokens)")
+                            if uuid is not None and row_uuid != uuid:
+                                checks["parquet_matches_bin"].fail(problems, f"{doc_where}: uuid {row_uuid} != {uuid}")
+                            if len(seq) != len(tokens) + 2 or not np.array_equal(seq[1:-1], tokens):
+                                checks["parquet_matches_bin"].fail(
+                                    problems, f"{doc_where}: .bin != [BOS]+parquet+[EOS]"
+                                )
+            if cursor is not None and cursor.has_more():
                 checks["parquet_matches_bin"].fail(
                     problems, f"rank {manifest['rank']} {bucket_name}: extra parquet rows"
                 )
