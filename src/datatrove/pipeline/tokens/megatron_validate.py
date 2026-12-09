@@ -261,6 +261,53 @@ class MegatronShardValidator(PipelineStep):
                 self.chunks.append((prefix, start, min(start + self.chunk_size, n_docs), offset))
             offset += n_docs
 
+    def _scan(self, shard: IndexedShard, start: int, end: int) -> tuple[list[int], dict] | None:
+        """Check documents ``start..end`` of a shard with numpy, all at once.
+
+        Returns the counters (documents, tokens, BOS/EOS present or missing) and, in order, the documents that need
+        `validate_document`: those that may fail a check (length <= 2, first/last token, an id out of range) and
+        those picked for decoding. Every other document passes every check, so the results are the same as checking
+        each document. ``None`` when the documents are not stored back to back (then each is checked on its own).
+        """
+        lengths = shard.lengths[start:end].astype(np.int64)
+        n = len(lengths)
+        counts = dict.fromkeys(("checked", "tokens", "bos", "eos", "missing_bos", "missing_eos"), 0)
+        if n == 0:
+            return [], counts
+        pointers = shard.pointers[start:end]
+        first = int(pointers[0])
+        if first % shard.itemsize or not np.array_equal(
+            pointers, first + np.concatenate(([0], np.cumsum(lengths[:-1]))) * shard.itemsize
+        ):
+            return None
+        total = int(lengths.sum())
+        tokens = np.frombuffer(shard.bin, shard.dtype, total, first) if total else np.zeros(0, shard.dtype)
+        ends = np.cumsum(lengths)
+        starts = ends - lengths
+        present = lengths > 0
+        safe_first = np.minimum(starts, max(total - 1, 0))
+        safe_last = np.maximum(ends - 1, 0)
+        suspect = lengths <= 2
+        counts["checked"], counts["tokens"] = n, total
+        if self.bos_id is not None:
+            ok = present & (tokens[safe_first] == self.bos_id) if total else np.zeros(n, bool)
+            counts["bos"] = int(ok.sum())
+            counts["missing_bos"] = n - counts["bos"]
+            suspect |= ~ok
+        if self.eos_id is not None:
+            ok = present & (tokens[safe_last] == self.eos_id) if total else np.zeros(n, bool)
+            counts["eos"] = int(ok.sum())
+            counts["missing_eos"] = n - counts["eos"]
+            suspect |= ~ok
+        out_of_range = np.flatnonzero((tokens < 0) | (tokens >= self.vocab_size)) if total else np.zeros(0, np.int64)
+        if out_of_range.size:
+            suspect[np.searchsorted(ends, out_of_range, side="right")] = True
+        if self.decode_rate > 0:
+            local = np.arange(start, end)
+            period = 1 if self.decode_rate >= 1.0 else max(1, int(round(1.0 / self.decode_rate)))
+            suspect |= local % period == 0  # same documents as should_decode
+        return (start + np.flatnonzero(suspect)).tolist(), counts
+
     def run(self, data: DocumentsPipeline = None, rank: int = 0, world_size: int = 1) -> DocumentsPipeline:
         """Validate this rank's chunks and write its report."""
         if self.lazy:
@@ -279,16 +326,24 @@ class MegatronShardValidator(PipelineStep):
         for prefix, start, end, shard_offset in my_chunks:
             with self.track_time(unit="chunk"):
                 shard = opened.setdefault(prefix, IndexedShard(prefix))
-                for local_index in range(start, end):
+                scan = self._scan(shard, start, end)
+                if scan is None:  # documents not stored back to back: check every document
+                    to_check = range(start, end)
+                else:  # counters done; only documents that may fail (or are decoded) need the full check
+                    to_check, counts = scan
+                    for key, value in counts.items():
+                        totals[key] += value
+                for local_index in to_check:
                     arr = shard[local_index]
-                    totals["checked"] += 1
-                    totals["tokens"] += int(arr.size)
-                    if self.bos_id is not None:
-                        has = arr.size > 0 and int(arr[0]) == self.bos_id
-                        totals["bos" if has else "missing_bos"] += 1
-                    if self.eos_id is not None:
-                        has = arr.size > 0 and int(arr[-1]) == self.eos_id
-                        totals["eos" if has else "missing_eos"] += 1
+                    if scan is None:
+                        totals["checked"] += 1
+                        totals["tokens"] += int(arr.size)
+                        if self.bos_id is not None:
+                            has = arr.size > 0 and int(arr[0]) == self.bos_id
+                            totals["bos" if has else "missing_bos"] += 1
+                        if self.eos_id is not None:
+                            has = arr.size > 0 and int(arr[-1]) == self.eos_id
+                            totals["eos" if has else "missing_eos"] += 1
                     reasons = validate_document(
                         arr,
                         self.vocab_size,

@@ -976,3 +976,96 @@ class TestCrashSafeMerge(_Tmp):
         with mock.patch("datatrove.pipeline.tokens.megatron_combine.os.replace", side_effect=spy):
             merge_indexed_shards(self.prefixes, self.p("direct", "m"))
         self.assertEqual(seen, [("m.bin.partial", "m.bin"), ("m.idx.partial", "m.idx")])
+
+
+class TestValidatorScan(_Tmp):
+    """The validator finds candidate documents with numpy and runs validate_document only on them: its reports must
+    equal checking every document one by one."""
+
+    def reference(self, root: str, vocab: int, bos: int | None = 1, eos: int | None = 2) -> dict:
+        totals = dict.fromkeys(("checked", "failed", "tokens", "bos", "eos", "missing_bos", "missing_eos"), 0)
+        failures = []
+        offset = 0
+        for prefix in discover_shard_prefixes(root):
+            shard = IndexedShard(prefix)
+            for i in range(len(shard)):
+                arr = shard[i]
+                totals["checked"] += 1
+                totals["tokens"] += int(arr.size)
+                if bos is not None:
+                    totals["bos" if arr.size and int(arr[0]) == bos else "missing_bos"] += 1
+                if eos is not None:
+                    totals["eos" if arr.size and int(arr[-1]) == eos else "missing_eos"] += 1
+                reasons = validate_document(arr, vocab, bos, eos)
+                if reasons:
+                    totals["failed"] += 1
+                    failures.append((offset + i, i, int(arr.size), reasons))
+            offset += len(shard)
+        return {"totals": totals, "failures": failures}
+
+    def validate(self, root: str, tasks: int = 1, **kwargs) -> dict:
+        kwargs.setdefault("vocab_size", 256000)
+        step = MegatronShardValidator(root, self.p(f"out{tasks}{len(kwargs)}"), **kwargs)
+        reports = []
+        for rank in range(tasks):
+            step.run(None, rank, tasks)
+            with open(self.p(f"out{tasks}{len(kwargs)}", "reports", f"{rank:05d}.json")) as f:
+                reports.append(json.load(f))
+        keys = ("checked", "failed", "tokens", "bos", "eos", "missing_bos", "missing_eos")
+        names = ("total_checked", "total_failed", "total_tokens_checked", "total_bos_at_start", "total_eos_at_end")
+        names += ("total_missing_bos_at_start", "total_missing_eos_at_end")
+        totals = {k: sum(r[n] for r in reports) for k, n in zip(keys, names)}
+        failures = [
+            (f["global_index"], f["local_index"], f["num_tokens"], f["reasons"])
+            for r in reports
+            for f in r["failures"]
+        ]
+        return {"totals": totals, "failures": failures}
+
+    def damaged(self) -> list[list[int]]:
+        rng = np.random.default_rng(3)
+        docs = [[1, *rng.integers(3, 255000, rng.integers(1, 30)).tolist(), 2] for _ in range(600)]
+        docs[4][0], docs[9][-1], docs[20][2], docs[33][1] = 9, 9, 300000, -4
+        docs[40], docs[41], docs[42] = [1, 2], [1], []
+        docs[50] = [9, 300000, -1]
+        return docs
+
+    def test_matches_per_document_checks(self):
+        docs = self.damaged()
+        write_shard(self.p("d", "a", "s0"), docs[:300])
+        write_shard(self.p("d", "b", "s1"), docs[300:])
+        expected = self.reference(self.p("d"), 256000)
+        self.assertEqual(expected["totals"]["failed"], 8)
+        self.assertEqual(self.validate(self.p("d")), expected)
+        self.assertEqual(self.validate(self.p("d"), tasks=3, chunk_size=37), expected)
+        no_ids = self.validate(self.p("d"), bos_id=None, eos_id=None)
+        self.assertEqual(no_ids, self.reference(self.p("d"), 256000, None, None))
+
+    def test_uint16_shard(self):
+        docs = [[1, 5, 6, 2]] * 50 + [[1, 59999, 2], [7, 5, 2], [1, 5, 61000]]
+        write_shard(self.p("u", "s"), docs, token_size=2)
+        self.assertEqual(self.validate(self.p("u"), vocab_size=60000), self.reference(self.p("u"), 60000))
+
+    def test_documents_not_back_to_back_fall_back(self):
+        write_shard(self.p("g", "s"), self.damaged()[:100])
+        path = self.p("g", "s.idx")
+        raw = bytearray(open(path, "rb").read())
+        n = struct.unpack("<Q", raw[18:26])[0]
+        lengths = np.frombuffer(bytes(raw[34 : 34 + 4 * n]), np.int32).copy()
+        pointers = np.frombuffer(bytes(raw[34 + 4 * n : 34 + 12 * n]), np.int64).copy()
+        lengths[[1, 2]], pointers[[1, 2]] = lengths[[2, 1]], pointers[[2, 1]]  # documents 1 and 2 swapped
+        raw[34 : 34 + 4 * n], raw[34 + 4 * n : 34 + 12 * n] = lengths.tobytes(), pointers.tobytes()
+        with open(path, "wb") as f:
+            f.write(raw)
+        step = MegatronShardValidator(self.p("g"), self.p("o"), 256000)
+        self.assertIsNone(step._scan(IndexedShard(self.p("g", "s")), 0, 100))  # the fallback path is taken
+        self.assertEqual(self.validate(self.p("g")), self.reference(self.p("g"), 256000))
+
+    def test_decoded_documents_are_checked(self):
+        docs = [[1, 5, 6, 2]] * 20
+        write_shard(self.p("w", "s"), docs)
+        step = MegatronShardValidator(self.p("w"), self.p("o"), 256000)
+        step.decode_rate = 0.1  # every 10th document is decoded, so it must be passed to validate_document
+        to_check, counts = step._scan(IndexedShard(self.p("w", "s")), 0, 20)
+        self.assertEqual(to_check, [0, 10])
+        self.assertEqual(counts["checked"], 20)
