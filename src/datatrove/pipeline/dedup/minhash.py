@@ -645,7 +645,9 @@ class MinhashDedupFilter(PipelineStep):
             raise FileNotFoundError
 
         with self.data_folder.open(f"{rank:06d}.remove", "rb") if has_removals else contextlib.nullcontext() as f:
-            with self.exclusion_writer if self.exclusion_writer else contextlib.nullcontext() as exc_writer:
+            with (
+                self.exclusion_writer if (self.exclusion_writer and has_removals) else contextlib.nullcontext()
+            ) as exc_writer:
 
                 def get_next() -> int | None:
                     if f is None:
