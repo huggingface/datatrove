@@ -15,18 +15,17 @@ classifiers = [
   "License :: OSI Approved :: Apache Software License",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 keywords = ["data", "machine", "learning", "processing"]
-requires-python = ">=3.10.0"
+requires-python = ">=3.11"
 dependencies = [
   "dill>=0.3.0",
   "fsspec>=2023.12.2",
-  "huggingface-hub>=1.6.0", # use the v1 client line by default; >=1.6.0 for HfFileSystemResolvedBucketPath (bucket writes)
+  "huggingface-hub>=2.0.0", # use the v2 client line; >=1.6.0 for HfFileSystemResolvedBucketPath (bucket writes), >=2.0.0 for list_jobs label filtering + pagination (what the JobsPipelineExecutor run check relies on)
   "humanize",
   "loguru>=0.7.0",
   "multiprocess",
@@ -85,7 +84,9 @@ multilingual = [
 inference = [
   "datatrove[io]",
   "aiofiles",
-  "httpx",
+  # 3.14.4 fixes two client bugs that matter for a pooled session (a cancelled request could leave its connection
+  # in the pool, and a complete Content-Length body could raise ClientPayloadError). Current vLLM has the same floor.
+  "aiohttp>=3.14.4",
   "aiosqlite",
   "vllm>=0.10.0",
   "sglang",
@@ -112,6 +113,7 @@ testing = [
   "datatrove[decont]",
   # Flask doesn't have correct dependencies on werkzeug, causing issues, thus we pin flask 3.1 (which currently works) to avoid it
   "flask>=3.1.0",
+  "httpx", # tests/pipeline/writers/test_disk_writer.py builds httpx responses
   "hypothesis",
   "pytest",
   "pytest-rerunfailures",
