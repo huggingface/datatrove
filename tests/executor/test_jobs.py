@@ -1151,9 +1151,10 @@ class TestJobsExecutor(unittest.TestCase):
             logging_dir=log_dir,
             token="hf_submit",
             secrets={"HF_TOKEN": "hf_worker"},
+            job_name="stage_explicit",
         )
         with _no_local_login(), patch("huggingface_hub.run_uv_job", fake_run):
-            with self.assertRaisesRegex(ValueError, "HF_TOKEN"):
+            with self.assertRaisesRegex(ValueError, "stage_explicit.*HF_TOKEN"):
                 explicit.run()
 
         from_login = JobsPipelineExecutor(
@@ -1161,9 +1162,10 @@ class TestJobsExecutor(unittest.TestCase):
             tasks=1,
             logging_dir=log_dir,
             secrets={"HF_TOKEN": "hf_worker"},
+            job_name="stage_login",
         )
         with patch("huggingface_hub.get_token", lambda: "hf_login"), patch("huggingface_hub.run_uv_job", fake_run):
-            with self.assertRaisesRegex(ValueError, "HF_TOKEN"):
+            with self.assertRaisesRegex(ValueError, "stage_login.*HF_TOKEN"):
                 from_login.run()
 
         self.assertEqual(submitted, [])
@@ -1483,15 +1485,166 @@ class TestJobsExecutor(unittest.TestCase):
             return fake_inspect(job_id=job_id, **kwargs)
 
         with (
-            patch("huggingface_hub.run_uv_job", side_effect=fake_run),
+            patch("huggingface_hub.run_uv_job", side_effect=fake_run) as mock_run,
             patch("huggingface_hub.inspect_job", side_effect=flaky_inspect),
         ):
             succeeded = executor.launch_job()
 
         self.assertTrue(succeeded)
+        self.assertEqual(mock_run.call_count, 2)
         self.assertGreaterEqual(inspect_calls["count"], 3)
         self.assertTrue(log_dir.isfile("stats.json"))
         self.assertEqual(executor.get_incomplete_ranks(), [])
+
+    def test_inspect_job_fast_fails_on_client_http_and_attribute_errors(self):
+        """Permanent 4xx Hub errors (except 408/429) and response AttributeError must not retry."""
+        from types import SimpleNamespace
+
+        from huggingface_hub.errors import HfHubHTTPError
+
+        for status_code in (401, 403, 404):
+            log_dir = get_datafolder(f"memory://jobs-v011/http-{status_code}")
+            executor = JobsPipelineExecutor(
+                pipeline=[_EmitBlock()],
+                tasks=1,
+                logging_dir=log_dir,
+                token="hf_faketoken",
+                poll_interval=0,
+            )
+            fake_run, _, _ = _make_fake_jobs(executor)
+            inspect_calls = {"count": 0}
+
+            def fail_http(*, job_id, _code=status_code, _calls=inspect_calls, **kwargs):
+                _calls["count"] += 1
+                raise HfHubHTTPError(
+                    f"HTTP {_code}", response=SimpleNamespace(status_code=_code, headers={}, request=None)
+                )
+
+            with (
+                patch("huggingface_hub.run_uv_job", side_effect=fake_run),
+                patch("huggingface_hub.inspect_job", side_effect=fail_http),
+                self.assertRaises(HfHubHTTPError),
+            ):
+                executor.launch_job()
+            self.assertEqual(inspect_calls["count"], 1, f"HTTP {status_code} should fail immediately")
+
+        # Transient 429 and 502 retry and recover without resubmitting
+        for status_code in (429, 502):
+            log_dir = get_datafolder(f"memory://jobs-v011/http-retry-{status_code}")
+            executor = JobsPipelineExecutor(
+                pipeline=[_EmitBlock()],
+                tasks=1,
+                logging_dir=log_dir,
+                token="hf_faketoken",
+                poll_interval=0,
+            )
+            fake_run, fake_inspect, _ = _make_fake_jobs(executor)
+            inspect_calls = {"count": 0}
+
+            def flaky_http(*, job_id, _code=status_code, _inspect=fake_inspect, _calls=inspect_calls, **kwargs):
+                _calls["count"] += 1
+                if _calls["count"] == 1:
+                    raise HfHubHTTPError(
+                        f"HTTP {_code}", response=SimpleNamespace(status_code=_code, headers={}, request=None)
+                    )
+                return _inspect(job_id=job_id, **kwargs)
+
+            with (
+                patch("huggingface_hub.run_uv_job", side_effect=fake_run) as mock_run,
+                patch("huggingface_hub.inspect_job", side_effect=flaky_http),
+            ):
+                self.assertTrue(executor.launch_job())
+            self.assertEqual(mock_run.call_count, 1)
+            self.assertEqual(inspect_calls["count"], 2)
+
+        # Malformed response AttributeError propagates immediately
+        log_dir = get_datafolder("memory://jobs-v011/inspect-attr-error")
+        executor = JobsPipelineExecutor(
+            pipeline=[_EmitBlock()],
+            tasks=1,
+            logging_dir=log_dir,
+            token="hf_faketoken",
+            poll_interval=0,
+        )
+        fake_run, _, _ = _make_fake_jobs(executor)
+        inspect_calls = {"count": 0}
+
+        def bad_response(*, job_id, **kwargs):
+            inspect_calls["count"] += 1
+            return SimpleNamespace()
+
+        with (
+            patch("huggingface_hub.run_uv_job", side_effect=fake_run),
+            patch("huggingface_hub.inspect_job", side_effect=bad_response),
+            self.assertRaises(AttributeError),
+        ):
+            executor.launch_job()
+        self.assertEqual(inspect_calls["count"], 1)
+
+    def test_inspect_job_consecutive_failure_cap_and_reset(self):
+        """Repeated transient inspect_job errors abort at the cap, while a successful poll resets the streak."""
+        from types import SimpleNamespace
+
+        # 2 failures -> 1 RUNNING poll (resets streak) -> 2 failures -> COMPLETED succeeds when cap is 3
+        log_dir = get_datafolder("memory://jobs-v011/inspect-cap-reset")
+        executor = JobsPipelineExecutor(
+            pipeline=[_EmitBlock()],
+            tasks=1,
+            logging_dir=log_dir,
+            token="hf_faketoken",
+            poll_interval=0,
+        )
+        fake_run, fake_inspect, _ = _make_fake_jobs(executor)
+        sequence = iter(
+            [
+                ConnectionError("blip 1"),
+                ConnectionError("blip 2"),
+                SimpleNamespace(status=SimpleNamespace(stage="RUNNING")),
+                ConnectionError("blip 3"),
+                ConnectionError("blip 4"),
+            ]
+        )
+
+        def recovering_inspect(*, job_id, **kwargs):
+            nxt = next(sequence, None)
+            if isinstance(nxt, Exception):
+                raise nxt
+            if nxt is not None:
+                return nxt
+            return fake_inspect(job_id=job_id, **kwargs)
+
+        with (
+            patch("datatrove.executor.jobs._MAX_INSPECT_FAILURES", 3),
+            patch("huggingface_hub.run_uv_job", side_effect=fake_run) as mock_run,
+            patch("huggingface_hub.inspect_job", side_effect=recovering_inspect),
+        ):
+            self.assertTrue(executor.launch_job())
+        self.assertEqual(mock_run.call_count, 1)
+
+        # 3 consecutive failures raises instead of hanging forever
+        log_dir2 = get_datafolder("memory://jobs-v011/inspect-cap-abort")
+        executor2 = JobsPipelineExecutor(
+            pipeline=[_EmitBlock()],
+            tasks=1,
+            logging_dir=log_dir2,
+            token="hf_faketoken",
+            poll_interval=0,
+        )
+        fake_run2, _, _ = _make_fake_jobs(executor2)
+        inspect_calls = {"count": 0}
+
+        def always_down(*, job_id, **kwargs):
+            inspect_calls["count"] += 1
+            raise ConnectionError("Hub down")
+
+        with (
+            patch("datatrove.executor.jobs._MAX_INSPECT_FAILURES", 3),
+            patch("huggingface_hub.run_uv_job", side_effect=fake_run2),
+            patch("huggingface_hub.inspect_job", side_effect=always_down),
+            self.assertRaises(ConnectionError),
+        ):
+            executor2.launch_job()
+        self.assertEqual(inspect_calls["count"], 3)
 
     def test_chain_with_duplicate_logging_dir_is_rejected(self):
         """Stages sharing a logging_dir collide on completions/ and labels, silently skipping downstream work."""

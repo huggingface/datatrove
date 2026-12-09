@@ -447,9 +447,11 @@ class InferenceServer(ABC):
                 )
                 raise ServerError(error_msg)
             except Exception as e:
-                if not self._server_ready.done():
-                    self._server_ready.set_exception(ServerError(e))
-                await self.server_cleanup()
+                try:
+                    await self.server_cleanup()
+                finally:
+                    if not self._server_ready.done():
+                        self._server_ready.set_exception(ServerError(e))
 
     async def server_cleanup(self) -> None:
         """

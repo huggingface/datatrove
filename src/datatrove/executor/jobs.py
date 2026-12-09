@@ -30,6 +30,8 @@ COORDINATOR_ENV_VAR = "DATATROVE_JOB_COORDINATOR"
 # Mirror of huggingface_hub._jobs_api.TERMINAL_JOB_STAGES, duplicated to avoid importing a private symbol.
 _TERMINAL_JOB_STAGES = ("COMPLETED", "ERROR", "CANCELED", "DELETED")
 _SUCCESS_JOB_STAGE = "COMPLETED"
+# Consecutive transient inspect_job failures tolerated per Job before aborting (~5 min at default 15s poll).
+_MAX_INSPECT_FAILURES = 20
 
 
 def _owns_label(run_id: str) -> str:
@@ -583,8 +585,8 @@ class JobsPipelineExecutor(PipelineExecutor):
             token = stage.token or get_token()
             if token and "HF_TOKEN" in stage_secrets and stage_secrets["HF_TOKEN"] != token:
                 raise ValueError(
-                    "Cannot pass a different HF_TOKEN in secrets= than token= (or the local login): "
-                    "the coordinator Job has only one HF_TOKEN. Pass token=... instead, or use launch_job()."
+                    f"Stage {stage.job_name!r} passes a different HF_TOKEN in secrets= than token= (or the local "
+                    "login): the coordinator Job has only one HF_TOKEN. Pass token=... instead, or use launch_job()."
                 )
             if token and "HF_TOKEN" not in stage_secrets:
                 stage_secrets["HF_TOKEN"] = token
@@ -826,10 +828,12 @@ class JobsPipelineExecutor(PipelineExecutor):
         Returns the array indices that still failed after ``max_retries``.
         """
         from huggingface_hub import inspect_job
+        from huggingface_hub.errors import HfHubHTTPError
 
         pending: deque[int] = deque(range(nb_jobs))
         running: dict[str, int] = {}  # job_id -> array_index
         retries: dict[int, int] = {}
+        inspect_failures: dict[str, int] = {}
         failed: list[int] = []
 
         def fill():
@@ -842,13 +846,28 @@ class JobsPipelineExecutor(PipelineExecutor):
             time.sleep(self.poll_interval)
             for job_id in list(running):
                 try:
-                    stage = inspect_job(job_id=job_id, namespace=self.namespace, token=token).status.stage
+                    job = inspect_job(job_id=job_id, namespace=self.namespace, token=token)
                 except Exception as e:
+                    if isinstance(e, (AttributeError, TypeError)):
+                        raise
+                    code = getattr(getattr(e, "response", None), "status_code", None)
+                    if (
+                        isinstance(e, HfHubHTTPError)
+                        and code is not None
+                        and 400 <= code < 500
+                        and code not in (408, 429)
+                    ):
+                        raise
+                    inspect_failures[job_id] = inspect_failures.get(job_id, 0) + 1
+                    if inspect_failures[job_id] >= _MAX_INSPECT_FAILURES:
+                        raise
                     logger.warning(
-                        f"Could not inspect Job {job_id} (array index {running[job_id]}) ({e!r}); "
-                        f"will retry on next poll."
+                        f"Could not inspect Job {job_id} (array index {running[job_id]}) "
+                        f"({inspect_failures[job_id]}/{_MAX_INSPECT_FAILURES}, {e!r}); will retry on next poll."
                     )
                     continue
+                inspect_failures.pop(job_id, None)
+                stage = job.status.stage
                 if stage not in _TERMINAL_JOB_STAGES:
                     continue
                 idx = running.pop(job_id)
