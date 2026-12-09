@@ -873,3 +873,106 @@ class TestTokenizerThreads(_PipelineBase):
             outputs.append(files)
         self.assertTrue(all(o == outputs[0] for o in outputs[1:]))
         self.assertTrue(outputs[0])
+
+
+class TestCrashSafeMerge(_Tmp):
+    """An interrupted merge never leaves a usable-looking output, and a re-run redoes it instead of skipping it."""
+
+    def setUp(self):
+        super().setUp()
+        self.prefixes = []
+        for i in range(3):
+            self.prefixes.append(self.p("in", f"s{i}"))
+            write_shard(self.prefixes[-1], [[1, 5 + i, 6, 2]] * (i + 2))
+        config = {"data": {"sources": [{"name": "x", "paths": [self.p("in") + "/*"]}]}}
+        self.task = plan_combine(config, self.p("out"))[0]
+        reference_merge(self.prefixes, self.p("ref"))
+
+    def assert_merged_ok(self):
+        for ext in (".bin", ".idx"):
+            with open(self.task.output_prefix + ext, "rb") as a, open(self.p("ref") + ext, "rb") as b:
+                self.assertEqual(a.read(), b.read())
+        self.assertTrue(os.path.exists(self.task.output_prefix + ".manifest.json"))
+        self.assertEqual(
+            [f for f in os.listdir(os.path.dirname(self.task.output_prefix)) if f.endswith(".partial")], []
+        )
+
+    def leftovers(self) -> list[str]:
+        folder = os.path.dirname(self.task.output_prefix)
+        return sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+
+    def test_partial_output_is_redone_not_skipped(self):
+        os.makedirs(os.path.dirname(self.task.output_prefix))
+        with open(self.task.output_prefix + ".bin", "wb") as f:
+            f.write(b"\x01\x00\x00\x00")  # a crash after a few bytes, no .idx, no manifest
+        with open(self.task.output_prefix + ".idx.partial", "wb") as f:
+            f.write(b"MMIDIDX")
+        self.assertEqual(run_merge_task(self.task)["status"], "ok")
+        self.assert_merged_ok()
+
+    def test_complete_output_is_skipped(self):
+        self.assertEqual(run_merge_task(self.task)["status"], "ok")
+        self.assertEqual(run_merge_task(self.task)["status"], "skipped_existing")
+        self.assertEqual(run_merge_task(self.task, overwrite=True)["status"], "ok")
+        self.assert_merged_ok()
+
+    def test_missing_manifest_means_incomplete(self):
+        self.assertEqual(run_merge_task(self.task)["status"], "ok")
+        os.remove(self.task.output_prefix + ".manifest.json")  # crash while writing the sidecars
+        self.assertEqual(run_merge_task(self.task)["status"], "ok")
+        self.assert_merged_ok()
+
+    def test_crash_during_merge_leaves_nothing(self):
+        from unittest import mock
+
+        real_copy = shutil.copyfileobj
+        calls = []
+
+        def crash_on_second(src, dst, length=0):
+            calls.append(1)
+            if len(calls) == 2:
+                raise OSError("disk full")
+            return real_copy(src, dst, length)
+
+        with mock.patch("datatrove.pipeline.tokens.megatron_combine.shutil.copyfileobj", side_effect=crash_on_second):
+            result = run_merge_task(self.task)
+        self.assertEqual(result["status"], "error")
+        self.assertIn("disk full", result["error"])
+        self.assertEqual(self.leftovers(), [])  # no .bin, .idx or .partial
+        self.assertEqual(run_merge_task(self.task)["status"], "ok")
+        self.assert_merged_ok()
+
+    def test_crash_during_single_source_copy_leaves_nothing(self):
+        from unittest import mock
+
+        config = {"data": {"sources": [{"name": "one", "paths": [self.prefixes[0]]}]}}
+        task = plan_combine(config, self.p("out"))[0]
+        real_copy2 = shutil.copy2
+        calls = []
+
+        def crash_on_idx(src, dst):
+            calls.append(1)
+            if len(calls) == 2:
+                raise OSError("node killed")
+            return real_copy2(src, dst)
+
+        with mock.patch("datatrove.pipeline.tokens.megatron_combine.shutil.copy2", side_effect=crash_on_idx):
+            self.assertEqual(run_merge_task(task)["status"], "error")
+        self.assertEqual(sorted(os.listdir(os.path.dirname(task.output_prefix))), [])
+        self.assertEqual(run_merge_task(task)["status"], "copied_single_source")
+        with open(task.output_prefix + ".bin", "rb") as a, open(self.prefixes[0] + ".bin", "rb") as b:
+            self.assertEqual(a.read(), b.read())
+
+    def test_merge_writes_partial_files_first(self):
+        from unittest import mock
+
+        seen = []
+        real_replace = os.replace
+
+        def spy(src, dst):
+            seen.append((os.path.basename(src), os.path.basename(dst)))
+            return real_replace(src, dst)
+
+        with mock.patch("datatrove.pipeline.tokens.megatron_combine.os.replace", side_effect=spy):
+            merge_indexed_shards(self.prefixes, self.p("direct", "m"))
+        self.assertEqual(seen, [("m.bin.partial", "m.bin"), ("m.idx.partial", "m.idx")])

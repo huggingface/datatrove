@@ -55,6 +55,8 @@ from datatrove.utils.logging import logger
 # Megatron-Core DType codes -> item size in bytes
 _DTYPE_SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 8, 7: 4, 8: 2}
 _COPY_BLOCK = 64 * 1024 * 1024
+_PARTIAL = ".partial"  # suffix of files still being written; renamed away when complete
+_OUTPUT_SUFFIXES = (".bin", ".idx", ".uuids.jsonl", ".metadata.jsonl", ".manifest.json")
 
 
 def safe_name(value: str) -> str:
@@ -274,6 +276,9 @@ def merge_indexed_shards(prefixes: list[str], output_prefix: str, multimodal: bo
     ``finalize``): ``.bin`` files are concatenated; the ``.idx`` holds all sequence lengths, pointers recomputed from
     them, and the document indices shifted by the sequences before them. Streams one input at a time.
 
+    Crash-safe: both files are written as ``<output_prefix>.bin.partial`` / ``.idx.partial`` and renamed to their
+    final names only once both are complete, so an interrupted merge never leaves a ``.bin`` or ``.idx`` behind.
+
     Args:
         prefixes: input shard paths without extension.
         output_prefix: output path without extension.
@@ -294,13 +299,14 @@ def merge_indexed_shards(prefixes: list[str], output_prefix: str, multimodal: bo
         raise ValueError(f"cannot merge shards with different dtypes {sorted(codes)}")
     code = codes.pop()
     itemsize = _DTYPE_SIZES[code]
-    with open(f"{output_prefix}.bin", "wb") as out:
+    bin_partial, idx_partial = f"{output_prefix}.bin{_PARTIAL}", f"{output_prefix}.idx{_PARTIAL}"
+    with open(bin_partial, "wb") as out:
         for prefix in prefixes:
             with open(f"{prefix}.bin", "rb") as f:
                 shutil.copyfileobj(f, out, _COPY_BLOCK)
     total_seq = sum(m[1] for m in meta)
     total_doc = 1 + sum(m[2] - 1 for m in meta)
-    with open(f"{output_prefix}.idx", "wb") as out:
+    with open(idx_partial, "wb") as out:
         out.write(_INDEX_HEADER)
         out.write(struct.pack("<Q", 1))
         out.write(struct.pack("<B", code))
@@ -323,6 +329,32 @@ def merge_indexed_shards(prefixes: list[str], output_prefix: str, multimodal: bo
         if multimodal:
             for prefix in prefixes:
                 out.write(_read_idx_arrays(f"{prefix}.idx", True)[3].tobytes(order="C"))
+    os.replace(bin_partial, f"{output_prefix}.bin")
+    os.replace(idx_partial, f"{output_prefix}.idx")
+
+
+def _copy_single_source(source: SourceShard, output_prefix: str) -> None:
+    """Copy one shard to ``output_prefix`` (via ``.partial`` files, renamed when both copies are complete)."""
+    for src, ext in ((source.bin_path, ".bin"), (source.idx_path, ".idx")):
+        shutil.copy2(src, f"{output_prefix}{ext}{_PARTIAL}")
+    for ext in (".bin", ".idx"):
+        os.replace(f"{output_prefix}{ext}{_PARTIAL}", f"{output_prefix}{ext}")
+
+
+def _output_complete(output_prefix: str) -> bool:
+    """A merged shard is complete once its ``.manifest.json`` exists: it is written last, atomically."""
+    return all(os.path.exists(f"{output_prefix}{ext}") for ext in (".bin", ".idx", ".manifest.json"))
+
+
+def _remove_output(output_prefix: str) -> list[str]:
+    """Delete every file of a merged shard, including ``.partial`` leftovers; returns the names removed."""
+    removed = []
+    for suffix in _OUTPUT_SUFFIXES:
+        for path in (f"{output_prefix}{suffix}", f"{output_prefix}{suffix}{_PARTIAL}"):
+            if os.path.exists(path):
+                os.remove(path)
+                removed.append(os.path.basename(path))
+    return removed
 
 
 def _write_sidecars(task: MergeTask, status: str, elapsed: float) -> dict:
@@ -407,9 +439,11 @@ def _write_sidecars(task: MergeTask, status: str, elapsed: float) -> dict:
         "output_bin_bytes": os.path.getsize(f"{task.output_prefix}.bin"),
         "output_idx_bytes": os.path.getsize(f"{task.output_prefix}.idx"),
     }
-    with open(f"{task.output_prefix}.manifest.json", "w", encoding="utf-8") as f:
+    manifest_path = f"{task.output_prefix}.manifest.json"
+    with open(f"{manifest_path}{_PARTIAL}", "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2, sort_keys=True)
         f.write("\n")
+    os.replace(f"{manifest_path}{_PARTIAL}", manifest_path)  # written last: marks the merged shard complete
     return result
 
 
@@ -426,21 +460,18 @@ def run_merge_task(task: MergeTask, overwrite: bool = False, dry_run: bool = Fal
         "total_idx_bytes": task.total_idx_bytes,
         "error": None,
     }
-    exists = os.path.exists(f"{task.output_prefix}.bin") or os.path.exists(f"{task.output_prefix}.idx")
-    if exists and not overwrite:
+    if _output_complete(task.output_prefix) and not overwrite:
         logger.info(f"[task skip] {task.task_id}: output exists: {task.output_prefix}")
         return base | {"status": "skipped_existing", "elapsed_sec": time.perf_counter() - started}
     if dry_run:
         return base | {"status": "dry_run", "elapsed_sec": time.perf_counter() - started}
-    for suffix in (".bin", ".idx", ".uuids.jsonl", ".metadata.jsonl", ".manifest.json"):
-        if os.path.exists(task.output_prefix + suffix):
-            os.remove(task.output_prefix + suffix)
+    removed = _remove_output(task.output_prefix)  # old output (overwrite) or leftovers of an interrupted merge
+    if removed and not overwrite:
+        logger.warning(f"[task redo] {task.task_id}: incomplete output from an interrupted run removed: {removed}")
     try:
         os.makedirs(os.path.dirname(task.output_prefix), exist_ok=True)
         if len(task.source_prefixes) == 1:
-            source = task.source_prefixes[0]
-            shutil.copy2(source.bin_path, f"{task.output_prefix}.bin")
-            shutil.copy2(source.idx_path, f"{task.output_prefix}.idx")
+            _copy_single_source(task.source_prefixes[0], task.output_prefix)
             status = "copied_single_source"
         else:
             merge_indexed_shards([s.prefix for s in task.source_prefixes], task.output_prefix, multimodal)
@@ -448,6 +479,7 @@ def run_merge_task(task: MergeTask, overwrite: bool = False, dry_run: bool = Fal
         return _write_sidecars(task, status, time.perf_counter() - started)
     except Exception as e:
         logger.error(f"[task error] {task.task_id}: {e!r}")
+        _remove_output(task.output_prefix)  # never leave a half-written merged shard behind
         return base | {"status": "error", "error": repr(e), "elapsed_sec": time.perf_counter() - started}
 
 
