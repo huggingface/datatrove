@@ -2,6 +2,7 @@ import gzip
 import multiprocessing
 import os
 import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -188,19 +189,27 @@ class TestDownloadFile(unittest.TestCase):
 
         class _Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
-                if self.path == "/file.bin":
+                path = self.path.split("?", 1)[0]
+                if path == "/file.bin":
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
                     self.wfile.write(payload)
-                elif self.path == "/redirect":
+                elif path == "/redirect":
                     self.send_response(302)
                     self.send_header("Location", "/file.bin")
                     self.end_headers()
-                elif self.path == "/no-length":
+                elif path == "/no-length":
                     self.send_response(200)
                     self.end_headers()
                     self.wfile.write(payload)
+                elif path == "/gzip":
+                    compressed = gzip.compress(payload)
+                    self.send_response(200)
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Content-Length", str(len(compressed)))
+                    self.end_headers()
+                    self.wfile.write(compressed)
                 else:
                     self.send_response(500)
                     self.end_headers()
@@ -274,12 +283,44 @@ class TestDownloadFile(unittest.TestCase):
         self.assertFalse(os.path.exists(dest))
         self.assertEqual(os.listdir(self.tmp_dir), [])
 
+    def test_download_http_gzip_content_encoding(self) -> None:
+        dest = os.path.join(self.tmp_dir, "decoded.bin")
+        with patch("datatrove.io.tqdm") as mock_tqdm:
+            mock_tqdm.return_value.__enter__.return_value = mock_tqdm.return_value
+            download_file(f"{self.base_url}/gzip", dest, progress=True)
+        self.assertEqual(Path(dest).read_bytes(), self.PAYLOAD)
+        self.assertIsNone(mock_tqdm.call_args.kwargs["total"])
+
+    def test_download_http_respects_umask_permissions(self) -> None:
+        dest = os.path.join(self.tmp_dir, "perms.bin")
+        ref = os.path.join(self.tmp_dir, "ref.bin")
+        with open(ref, "wb") as f:
+            f.write(b"x")
+        download_file(f"{self.base_url}/file.bin", dest, progress=False)
+        self.assertEqual(stat.S_IMODE(os.stat(dest).st_mode), stat.S_IMODE(os.stat(ref).st_mode))
+
+    def test_download_http_strips_query_from_progress_desc(self) -> None:
+        dest = os.path.join(self.tmp_dir, "query.bin")
+        with patch("datatrove.io.tqdm") as mock_tqdm:
+            mock_tqdm.return_value.__enter__.return_value = mock_tqdm.return_value
+            download_file(f"{self.base_url}/file.bin?token=secret", dest, progress=True)
+        self.assertEqual(Path(dest).read_bytes(), self.PAYLOAD)
+        self.assertNotIn("secret", mock_tqdm.call_args.kwargs["desc"])
+        self.assertIn("file.bin", mock_tqdm.call_args.kwargs["desc"])
+
     def test_download_non_http_uses_fsspec(self) -> None:
         src = os.path.join(self.tmp_dir, "src.bin")
         dest = os.path.join(self.tmp_dir, "dest.bin")
         Path(src).write_bytes(b"local-bytes")
         download_file(src, dest, progress=False)
         self.assertEqual(Path(dest).read_bytes(), b"local-bytes")
+
+    def test_download_non_http_accepts_pathlib_path(self) -> None:
+        src = Path(self.tmp_dir) / "src_path.bin"
+        dest = Path(self.tmp_dir) / "dest_path.bin"
+        src.write_bytes(b"pathlib-bytes")
+        download_file(src, dest, progress=False)
+        self.assertEqual(dest.read_bytes(), b"pathlib-bytes")
 
 
 if __name__ == "__main__":

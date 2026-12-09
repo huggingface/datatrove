@@ -1,7 +1,9 @@
+import contextlib
 import os
-import tempfile
+import uuid
 from glob import has_magic
 from typing import IO, Callable, TypeAlias
+from urllib.parse import urlparse
 
 from fsspec import AbstractFileSystem
 from fsspec.callbacks import NoOpCallback, TqdmCallback
@@ -334,10 +336,11 @@ def file_is_local(path: DataFileLike):
     return isinstance(fs, LocalFileSystem)
 
 
-def _download_http_file(remote_path: str, local_path: str, progress: bool = True) -> None:
+def _download_http_file(remote_path: str, local_path: str | os.PathLike[str], progress: bool = True) -> None:
     abs_local_path = os.path.abspath(local_path)
     parent_dir = os.path.dirname(abs_local_path)
     os.makedirs(parent_dir, exist_ok=True)
+    desc_name = os.path.basename(urlparse(remote_path).path) or os.path.basename(abs_local_path)
     tmp_path: str | None = None
     try:
         with httpx.stream("GET", remote_path, follow_redirects=True, timeout=60.0) as response:
@@ -351,16 +354,12 @@ def _download_http_file(remote_path: str, local_path: str, progress: bool = True
                 )
             except ValueError:
                 total = None
-            fd, tmp_path = tempfile.mkstemp(
-                dir=parent_dir,
-                prefix=f".{os.path.basename(abs_local_path)}.",
-                suffix=".part",
-            )
+            tmp_path = os.path.join(parent_dir, f".{os.path.basename(abs_local_path)}.{uuid.uuid4().hex}.part")
             with (
-                os.fdopen(fd, "wb") as out_file,
+                open(tmp_path, "xb") as out_file,
                 tqdm(
                     total=total,
-                    desc=f"↓ Downloading {os.path.basename(remote_path)}",
+                    desc=f"↓ Downloading {desc_name}",
                     unit="B",
                     unit_scale=True,
                     unit_divisor=1024,
@@ -373,12 +372,15 @@ def _download_http_file(remote_path: str, local_path: str, progress: bool = True
                     pbar.update(len(chunk))
         os.replace(tmp_path, abs_local_path)
     except BaseException:
-        if tmp_path is not None and os.path.exists(tmp_path):
-            os.unlink(tmp_path)
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
         raise
 
 
-def download_file(remote_path: str, local_path: str, progress: bool = True) -> None:
+def download_file(
+    remote_path: str | os.PathLike[str], local_path: str | os.PathLike[str], progress: bool = True
+) -> None:
     """Download a file from a remote path to a local path.
 
     HTTP(S) URLs are streamed directly via ``huggingface_hub.utils.httpx`` so callers do not
@@ -389,7 +391,7 @@ def download_file(remote_path: str, local_path: str, progress: bool = True) -> N
         local_path: Destination local file path.
         progress: Whether to display a tqdm progress bar.
     """
-    if remote_path.lower().startswith(("http://", "https://")):
+    if isinstance(remote_path, str) and remote_path.lower().startswith(("http://", "https://")):
         _download_http_file(remote_path, local_path, progress=progress)
         return
 
