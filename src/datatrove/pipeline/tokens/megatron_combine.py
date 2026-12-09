@@ -595,7 +595,8 @@ def write_plan(path: str, tasks: list[MergeTask], data_config: str | None, targe
 
 
 class MegatronShardMerger(PipelineStep):
-    """Datatrove step that runs the merge tasks of a combiner config; merge task ``i`` runs on rank ``i % world_size``.
+    """Datatrove step that runs the merge tasks of a combiner config, split between the ranks by size
+    (`assign_tasks`).
 
     By default the plan is built when the step is created (on the machine that launches the run), so ``len(step.tasks)``
     is known and can be used as the number of datatrove tasks. With ``lazy=True`` the plan is built when the step runs

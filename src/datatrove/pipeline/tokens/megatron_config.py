@@ -211,7 +211,7 @@ class CombineConfig:
         name: category name used for the generated config (default: the ``output.idxbin`` folder name).
         target_size: max ``.bin`` per merged shard (``None`` = one shard per category).
         overwrite: replace existing merged shards.
-        tasks: datatrove tasks; merge task ``i`` runs on task ``i % tasks`` (default 32).
+        tasks: datatrove tasks; merge tasks are split between them by size (default 32).
         workers: tasks at the same time (as ``run.workers``).
     """
 
