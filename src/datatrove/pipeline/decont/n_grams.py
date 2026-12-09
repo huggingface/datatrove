@@ -59,7 +59,7 @@ class NGramsDecontIndexer(PipelineStep):
       https://huggingface.co/docs/lighteval/available-tasks as `lighteval_tasks`
       - a path to a text file containing one such list, with one "suite|task" per line as `lighteval_tasks`
       you can also define your custom tasks with `custom_lighteval_tasks`. See explanation for `custom_tasks` here:
-      https://github.com/huggingface/lighteval/tree/main?tab=readme-ov-file#evaluate-a-model-on-extended-community-or-custom-tasks
+      https://huggingface.co/docs/lighteval/adding-a-custom-task
 
     """
 
