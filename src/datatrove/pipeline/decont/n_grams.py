@@ -55,8 +55,8 @@ class NGramsDecontIndexer(PipelineStep):
     Ways to provide task data:
       - as input documents from the previous pipeline step with "text=label/correct answer"
         and metadata={"query": query/prompt/input, "task": task name}
-      - as a list of strings in the format "suite|task" from the lighteval metadata table:
-      https://github.com/huggingface/lighteval/blob/main/src/lighteval/tasks/tasks_table.jsonl as `lighteval_tasks`
+      - as a list of strings in the format "suite|task" from the lighteval task list:
+      https://huggingface.co/docs/lighteval/available-tasks as `lighteval_tasks`
       - a path to a text file containing one such list, with one "suite|task" per line as `lighteval_tasks`
       you can also define your custom tasks with `custom_lighteval_tasks`. See explanation for `custom_tasks` here:
       https://github.com/huggingface/lighteval/tree/main?tab=readme-ov-file#evaluate-a-model-on-extended-community-or-custom-tasks

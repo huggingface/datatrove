@@ -502,7 +502,7 @@ deployment:
 | --- | --- |
 | `HuggingFaceBucketWriter` | Large datasets, staged Xet uploads, auto-create the bucket. Supports `overwrite=True` to replace existing files. |
 | Direct fsspec path (`hf://buckets/...`) on any reader/writer | Simple read/write through `HfFileSystem`; no extra setup. |
-| [`hf-mount`](https://huggingface.co/docs/hub/storage-buckets-mount) (FUSE/NFS) | Best read performance with zero code changes; treat the bucket like a local dir. |
+| [`hf-mount`](https://huggingface.co/docs/hub/storage-buckets-access#mount-as-a-local-filesystem) (FUSE/NFS) | Best read performance with zero code changes; treat the bucket like a local dir. |
 | [HF Jobs volume mounts](https://huggingface.co/docs/huggingface_hub/main/guides/jobs#volume-mounts) | Zero setup when running on HF infra; the bucket is mounted at the path you choose. |
 
 Reading uses the existing `ParquetReader` / `JsonlReader` blocks — no dedicated
