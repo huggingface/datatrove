@@ -721,8 +721,16 @@ class TestSlurmPipeline(_PipelineBase):
         names = [j["sbatch"]["job-name"] for j in stage_jobs]
         self.assertEqual(names, [f"megatron_{s}" for s in ("tokenize", "verify", "combine", "validate", "checks")])
         self.assertEqual(len(jobs), 10)  # + one merge_stats job per stage
-        for previous, job in zip(stage_jobs, stage_jobs[1:]):
-            self.assertEqual(job["dependency"], f"afterok:{previous['id']}")
+        ids = {name.removeprefix("megatron_"): job["id"] for name, job in zip(names, stage_jobs)}
+        waits = {
+            name.removeprefix("megatron_"): sorted(
+                d.removeprefix("afterok:") for d in job["dependency"].split(",") if d
+            )
+            for name, job in zip(names, stage_jobs)
+        }
+        expected = {"tokenize": [], "verify": ["tokenize"], "combine": ["tokenize"], "validate": ["combine"]}
+        expected["checks"] = ["validate", "verify"]  # verify and combine run at the same time
+        self.assertEqual(waits, {stage: sorted(ids[d] for d in deps) for stage, deps in expected.items()})
         tokenize = stage_jobs[0]["sbatch"]
         self.assertEqual(
             (tokenize["partition"], tokenize["cpus-per-task"], tokenize["time"]), ("defq", "8", "01:00:00")
@@ -797,6 +805,82 @@ class TestSlurmPipeline(_PipelineBase):
         stage_status = [status[j["id"]] for j in self.slurm.jobs() if "merge_stats" not in j["script"]]
         self.assertNotEqual(stage_status[0], 0)
         self.assertEqual(stage_status[1:], [-1, -1, -1, -1])  # afterok: never started
+
+    def test_stage_dependencies(self):
+        from datatrove.pipeline.tokens.megatron_config import stage_dependencies
+
+        every = ["tokenize", "verify", "combine", "validate", "checks"]
+        self.assertEqual(
+            stage_dependencies(every, parallel=False),
+            {
+                "tokenize": [],
+                "verify": ["tokenize"],
+                "combine": ["verify"],
+                "validate": ["combine"],
+                "checks": ["validate"],
+            },
+        )
+        cases = {
+            tuple(every): {
+                "verify": ["tokenize"],
+                "combine": ["tokenize"],
+                "validate": ["combine"],
+                "checks": ["verify", "validate"],
+            },
+            ("tokenize", "verify", "validate", "checks"): {
+                "verify": ["tokenize"],
+                "validate": ["tokenize"],
+                "checks": ["verify", "validate"],
+            },
+            ("tokenize", "verify", "checks"): {"verify": ["tokenize"], "checks": ["verify"]},  # skip_rescan
+            ("tokenize", "combine", "validate", "checks"): {
+                "combine": ["tokenize"],
+                "validate": ["combine"],
+                "checks": ["validate"],
+            },
+            ("verify", "combine", "validate", "checks"): {
+                "verify": [],
+                "combine": [],
+                "validate": ["combine"],
+                "checks": ["verify", "validate"],
+            },
+        }
+        for stages, expected in cases.items():
+            with self.subTest(stages=stages):
+                self.assertEqual(
+                    stage_dependencies(list(stages), parallel=True),
+                    {"tokenize": [], **expected} if "tokenize" in stages else expected,
+                )
+
+    def test_without_combine_validate_runs_next_to_verify(self):
+        from datatrove.pipeline.tokens.megatron_config import main
+
+        self.assertEqual(main(["--config", self.slurm_config(combine={"enabled": False})]), 0)
+        jobs = {j["sbatch"]["job-name"]: j for j in self.slurm.jobs() if "merge_stats" not in j["script"]}
+        tokenize = jobs["megatron_tokenize"]["id"]
+        self.assertEqual(jobs["megatron_verify"]["dependency"], f"afterok:{tokenize}")
+        self.assertEqual(jobs["megatron_validate"]["dependency"], f"afterok:{tokenize}")
+        self.assertEqual(
+            sorted(jobs["megatron_checks"]["dependency"].split(",")),
+            sorted(f"afterok:{jobs[n]['id']}" for n in ("megatron_verify", "megatron_validate")),
+        )
+        self.assertEqual(set(self.slurm.run_jobs().values()), {0})
+        self.assertTrue(self.summary()["passed"])
+
+    def test_resubmit_runs_only_unfinished_stages(self):
+        from datatrove.pipeline.tokens.megatron_config import main
+
+        path = self.slurm_config()
+        self.assertEqual(main(["--config", path]), 0)
+        self.assertEqual(set(self.slurm.run_jobs().values()), {0})
+        for stage in ("validate", "checks"):  # these two "did not finish"
+            shutil.rmtree(self.p("idx", "topic", f"_datatrove_logs_{stage}", "completions"))
+        before = len(self.slurm.jobs())
+        self.assertEqual(main(["--config", path]), 0)
+        new = [j for j in self.slurm.jobs()[before:] if "merge_stats" not in j["script"]]
+        self.assertEqual([j["sbatch"]["job-name"] for j in new], ["megatron_validate", "megatron_checks"])
+        self.assertEqual(new[0]["dependency"], "")  # combine is done: nothing to wait for
+        self.assertEqual(new[1]["dependency"], f"afterok:{new[0]['id']}")  # verify is done too
 
     def test_slurm_config_errors(self):
         from datatrove.pipeline.tokens.megatron_config import ConfigError, load_config

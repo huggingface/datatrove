@@ -55,6 +55,7 @@ from typing import Any
 
 import yaml
 
+from datatrove.executor.slurm import SlurmPipelineExecutor
 from datatrove.pipeline.base import PipelineStep
 from datatrove.pipeline.tokens.megatron_tokenizer import (
     TOKENIZER_BACKENDS,
@@ -62,6 +63,7 @@ from datatrove.pipeline.tokens.megatron_tokenizer import (
     MegatronTokenizer,
     parse_size,
 )
+from datatrove.utils.logging import logger
 
 
 @dataclass
@@ -808,8 +810,6 @@ class MegatronPipelineChecks(PipelineStep):
         """
         import json
 
-        from datatrove.utils.logging import logger
-
         summary = pipeline_checks(self.config)
         path = os.path.join(self.config.output.idxbin, "pipeline_summary.json")
         with open(path, "w") as f:
@@ -895,10 +895,62 @@ def _stage_workers(config: MegatronTokenizeConfig, stage: str) -> int:
     }[stage]
 
 
+def stage_dependencies(stages: list[str], parallel: bool) -> dict[str, list[str]]:
+    """The stages each stage waits for, among ``stages``.
+
+    ``parallel=False``: each waits for the one before. ``parallel=True`` (Slurm): only for the stages whose output it
+    reads, so verify, combine (and validate without combine) all start when tokenize ends: verify and combine read
+    the tokenizer output, validate reads the merged shards (or the tokenizer output), and checks reads every report.
+    """
+    if not parallel:
+        return {stage: stages[i - 1 : i] for i, stage in enumerate(stages)}
+    present = set(stages)
+    deps: dict[str, list[str]] = {}
+    for stage in stages:
+        if stage in ("verify", "combine"):
+            wanted = ["tokenize"]
+        elif stage == "validate":
+            wanted = ["combine"] if "combine" in present else ["tokenize"]
+        elif stage == "checks":  # every stage nothing else waits for
+            waited_for = {d for others in deps.values() for d in others}
+            wanted = [other for other in stages if other != "checks" and other not in waited_for]
+        else:
+            wanted = []
+        deps[stage] = [d for d in wanted if d in present]
+    return deps
+
+
+class MultiDependencySlurmExecutor(SlurmPipelineExecutor):
+    """A `SlurmPipelineExecutor` that also waits (``afterok``) for ``extra_depends``, launching them first if needed.
+    datatrove's executor takes a single ``depends``."""
+
+    def __init__(self, *args, extra_depends: list[SlurmPipelineExecutor] | None = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.extra_depends = list(extra_depends or [])
+        self.extra_depends_job_ids: list[str] = []
+
+    def launch_job(self):
+        for dep in self.extra_depends:
+            if not dep.job_id:
+                logger.info(f'Launching dependency job "{dep.job_name}"')
+                dep.launch_job()
+            if dep.job_id != -1:  # -1: every task already done
+                self.extra_depends_job_ids.append(dep.job_id)
+        self.extra_depends = []  # do not pickle the other executors with this one
+        super().launch_job()
+
+    @property
+    def dependency(self) -> str:
+        kind = "afterany" if self.run_on_dependency_fail else "afterok"
+        extra = [f"{kind}:{job_id}" for job_id in self.extra_depends_job_ids]
+        return ",".join([d for d in [super().dependency] if d] + extra)
+
+
 def build_stage_executors(
     config: MegatronTokenizeConfig, executor: str | None = None, stages: tuple[str, ...] = STAGES
 ) -> list:
-    """One executor per enabled stage, each depending on the one before (run the last one to run them all).
+    """One executor per enabled stage. Locally each waits for the one before (run the last one to run them all); on
+    Slurm each waits only for the stages it reads from (`stage_dependencies`), so verify and combine run together.
 
     Args:
         config: a validated config.
@@ -910,10 +962,14 @@ def build_stage_executors(
     """
     executor = executor or config.run.executor
     executors: list = []
-    for stage, pipeline, tasks in stage_pipelines(config, stages, executor):
+    planned = stage_pipelines(config, stages, executor)
+    deps = stage_dependencies([stage for stage, _, _ in planned], parallel=executor == "slurm")
+    by_stage: dict[str, Any] = {}
+    for stage, pipeline, tasks in planned:
         workers = _stage_workers(config, stage)
         logging_dir = stage_logging_dir(config, stage)
-        depends = executors[-1] if executors else None
+        waits_for = [by_stage[d] for d in deps[stage]]
+        depends = waits_for[-1] if waits_for else None
         if executor == "local":
             from datatrove.executor import LocalPipelineExecutor
 
@@ -927,11 +983,9 @@ def build_stage_executors(
                 )
             )
         elif executor == "slurm":
-            from datatrove.executor import SlurmPipelineExecutor
-
             sl, st = config.slurm, getattr(config.slurm, stage)
             executors.append(
-                SlurmPipelineExecutor(
+                MultiDependencySlurmExecutor(
                     pipeline,
                     tasks=tasks,
                     time=st.time or sl.time,
@@ -953,10 +1007,12 @@ def build_stage_executors(
                     tasks_per_job=st.tasks_per_job or 1,
                     mail_user=sl.mail_user,
                     requeue=sl.requeue,
+                    extra_depends=waits_for[:-1],
                 )
             )
         else:
             raise ConfigError(f"unknown executor {executor!r}")
+        by_stage[stage] = executors[-1]
     return executors
 
 
@@ -965,8 +1021,9 @@ def main(argv: list[str] | None = None) -> int:
 
     ``--stage all`` (default) runs tokenize -> verify -> combine -> validate -> checks; with
     ``run.executor: slurm`` (or ``--executor slurm``) every stage is submitted as a Slurm job array that waits for
-    the previous one, and the command returns once they are submitted. ``--stage tokenize`` runs only this node's
-    tokenize tasks (one copy per node under ``srun``); ``--stage finish`` runs the other stages here.
+    the stages it reads from (verify and combine run at the same time), and the command returns once they are
+    submitted. ``--stage tokenize`` runs only this node's tokenize tasks (one copy per node under ``srun``);
+    ``--stage finish`` runs the other stages here.
     Exit code 0 = OK (or submitted), 1 = a check failed, 2 = bad config.
     """
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1006,7 +1063,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     executors = build_stage_executors(config, stages=stages)
     try:
-        executors[-1].run()
+        if config.run.executor == "slurm":
+            for ex in executors:  # each submits the jobs it waits for first; a submitted job has a job_id
+                if ex.job_id is None:
+                    ex.run()
+        else:
+            executors[-1].run()
     except Exception as e:  # a stage failed (the checks stage raises when a check fails)
         sys.stderr.write(f"{type(e).__name__}: {e}\nRESULT: FAIL\n")
         return 1
