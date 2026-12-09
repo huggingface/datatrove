@@ -1130,15 +1130,43 @@ class TestJobsExecutor(unittest.TestCase):
         self.assertEqual(set(_probes()), {"A-0", "A-1", "B-0", "B-1", "C-0"})
 
     def test_chain_accepts_a_token_passed_as_an_hf_token_secret(self):
-        """An ``HF_TOKEN`` secret overrides a stage's token=, so it is what the chain is compared on."""
+        """A stage with no token= and no local login can supply the matching token via ``secrets['HF_TOKEN']``."""
         a, b, c = _three_stage_chain("token-secret")
-        a.token = "hf_overridden"
+        a.token = None
         a.secrets = {"SECRET_A": "value-a", "HF_TOKEN": "hf_chaintoken"}
         hub = _make_chain_hub()
         with _no_local_login():
             _run_with_hub(c, hub)
         self.assertEqual(set(_probes()), {"A-0", "A-1", "B-0", "B-1", "C-0"})
         self.assertEqual({job["hf_token_secret"] for job in hub[2].values()}, {"hf_chaintoken"})
+
+    def test_run_rejects_mismatched_hf_token_secret(self):
+        """Passing a different ``secrets['HF_TOKEN']`` than ``token=`` or the local login raises before submitting."""
+        fake_run, submitted = _make_record_only_fake()
+        log_dir = get_datafolder("memory://jobs-v011/token-vs-secret")
+
+        explicit = JobsPipelineExecutor(
+            pipeline=[_EmitBlock()],
+            tasks=1,
+            logging_dir=log_dir,
+            token="hf_submit",
+            secrets={"HF_TOKEN": "hf_worker"},
+        )
+        with _no_local_login(), patch("huggingface_hub.run_uv_job", fake_run):
+            with self.assertRaisesRegex(ValueError, "HF_TOKEN"):
+                explicit.run()
+
+        from_login = JobsPipelineExecutor(
+            pipeline=[_EmitBlock()],
+            tasks=1,
+            logging_dir=log_dir,
+            secrets={"HF_TOKEN": "hf_worker"},
+        )
+        with patch("huggingface_hub.get_token", lambda: "hf_login"), patch("huggingface_hub.run_uv_job", fake_run):
+            with self.assertRaisesRegex(ValueError, "HF_TOKEN"):
+                from_login.run()
+
+        self.assertEqual(submitted, [])
 
     def test_chain_accepts_a_token_on_the_launched_stage_only_without_a_login(self):
         """A stage with no token= and no local login has no second token: it uses the coordinator's."""
@@ -1434,6 +1462,48 @@ class TestJobsExecutor(unittest.TestCase):
         log_dir = get_datafolder("memory://jobs-coordinator/env-reserved")
         with self.assertRaises(ValueError):
             JobsPipelineExecutor(pipeline=[_EmitBlock()], tasks=1, logging_dir=log_dir, env={COORDINATOR_ENV_VAR: "1"})
+
+    def test_transient_inspect_job_error_keeps_polling(self):
+        """A single transient Hub error from inspect_job must not kill the supervisor and orphan workers."""
+        log_dir = get_datafolder("memory://jobs-v011/transient-inspect")
+        executor = JobsPipelineExecutor(
+            pipeline=[_EmitBlock()],
+            tasks=2,
+            logging_dir=log_dir,
+            token="hf_faketoken",
+            poll_interval=0,
+        )
+        fake_run, fake_inspect, _ = _make_fake_jobs(executor)
+        inspect_calls = {"count": 0}
+
+        def flaky_inspect(*, job_id, **kwargs):
+            inspect_calls["count"] += 1
+            if inspect_calls["count"] == 1:
+                raise ConnectionError("502 Bad Gateway")
+            return fake_inspect(job_id=job_id, **kwargs)
+
+        with (
+            patch("huggingface_hub.run_uv_job", side_effect=fake_run),
+            patch("huggingface_hub.inspect_job", side_effect=flaky_inspect),
+        ):
+            succeeded = executor.launch_job()
+
+        self.assertTrue(succeeded)
+        self.assertGreaterEqual(inspect_calls["count"], 3)
+        self.assertTrue(log_dir.isfile("stats.json"))
+        self.assertEqual(executor.get_incomplete_ranks(), [])
+
+    def test_chain_with_duplicate_logging_dir_is_rejected(self):
+        """Stages sharing a logging_dir collide on completions/ and labels, silently skipping downstream work."""
+        a, b, c = _three_stage_chain("dup-logging-dir")
+        c.logging_dir = a.logging_dir
+        fake_run, submitted = _make_record_only_fake()
+        with patch("huggingface_hub.run_uv_job", fake_run):
+            with self.assertRaisesRegex(ValueError, "logging_dir"):
+                c.run()
+            with self.assertRaisesRegex(ValueError, "logging_dir"):
+                c.launch_job()
+        self.assertEqual(submitted, [])
 
 
 if __name__ == "__main__":

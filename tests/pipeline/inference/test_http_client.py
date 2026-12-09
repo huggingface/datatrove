@@ -194,3 +194,57 @@ def test_cleanup_closes_session_even_if_it_fails():
         await client.server_cleanup()
 
     asyncio.run(run())
+
+
+def test_inference_server_checks_aiohttp_dependency_on_init(monkeypatch):
+    """InferenceServer must fail immediately on init if aiohttp is missing instead of hanging in _wait_until_ready."""
+    from datatrove.utils import _import_utils
+
+    monkeypatch.setattr(_import_utils, "_is_package_available", lambda pkg: False if pkg == "aiohttp" else True)
+
+    async def run():
+        with pytest.raises(ImportError, match="aiohttp"):
+            _LocalServer(_config(), port=1)
+
+    asyncio.run(run())
+
+
+def test_wait_until_ready_does_not_swallow_import_error():
+    """Missing optional dependencies in is_ready() must propagate immediately rather than sleeping until timeout."""
+
+    class _MissingDepServer(_LocalServer):
+        async def is_ready(self) -> bool:
+            raise ModuleNotFoundError("No module named 'aiohttp'")
+
+    async def run():
+        server = _MissingDepServer(_config(), port=1)
+        with pytest.raises(ModuleNotFoundError, match="aiohttp"):
+            await asyncio.wait_for(server._wait_until_ready(max_attempts=5, delay_sec=10.0), timeout=2.0)
+
+    asyncio.run(run())
+
+
+def test_bg_start_server_does_not_retry_import_error():
+    """ImportError during startup must not be retried server_start_max_retries times."""
+    start_calls = 0
+
+    class _MissingDepServer(_LocalServer):
+        async def start_server(self) -> None:
+            nonlocal start_calls
+            start_calls += 1
+            return None
+
+        async def is_ready(self) -> bool:
+            raise ModuleNotFoundError("No module named 'aiohttp'")
+
+    async def run():
+        server = _MissingDepServer(_config(server_start_max_retries=3, server_ready_delay_sec=10.0), port=1)
+        await asyncio.wait_for(server.bg_start_server(), timeout=2.0)
+        assert start_calls == 1
+        assert server._server_ready.done()
+        exc = server._server_ready.exception()
+        assert exc is not None
+        assert "aiohttp" in str(exc)
+        assert server._server_monitoring_task is None
+
+    asyncio.run(run())
