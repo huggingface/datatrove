@@ -1469,7 +1469,8 @@ class TestLinkSingleSourceConfig(_PipelineBase):
 @require_pyarrow
 @require_yaml
 class TestExampleScript(_PipelineBase):
-    """examples/megatron_tokenize/tokenize_megatron.py (the blocks wired by hand) gives the same files as the YAML run."""
+    """examples/megatron_tokenize/tokenize_megatron.py (Slurm job arrays wired by hand) gives the same files as the
+    YAML run."""
 
     def test_same_output_as_the_yaml_pipeline(self):
         import subprocess
@@ -1483,14 +1484,32 @@ class TestExampleScript(_PipelineBase):
         import sentencepiece as spm
 
         vocab = spm.SentencePieceProcessor(model_file=self.model).get_piece_size()
-        args = ["--executor", "local", "--input", self.p("in"), "--tokenizer", self.model, "--vocab-size", str(vocab)]
-        args += ["--tasks", "3", "--workers", "1", "--shard-size", "300B", "--combine-target-size", "1KB"]
+        args = ["--input", self.p("in"), "--tokenizer", self.model, "--vocab-size", str(vocab), "--venv", "none"]
+        args += ["--tasks", "3", "--shard-size", "300B", "--combine-target-size", "1KB", "--partition", "defq"]
+        slurm = FakeSlurm(self.p("fake_slurm"))
         out = subprocess.run(
             [sys.executable, script, *args, "--idxbin", self.p("script", "topic"), "--parquet", self.p("script_pq")],
             capture_output=True,
             text=True,
+            env=dict(os.environ, PATH=slurm.path),
         )
         self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        jobs = [j for j in slurm.jobs() if "merge_stats" not in j["script"]]
+        names = {j["id"]: j["sbatch"]["job-name"].removeprefix("megatron_") for j in jobs}
+        waits = {names[j["id"]]: sorted(names[d.split(":")[1]] for d in j["dependency"].split(",") if d) for j in jobs}
+        self.assertEqual(
+            waits,
+            {
+                "tokenize": [],
+                "verify": ["tokenize"],
+                "combine": ["tokenize"],
+                "validate": ["combine"],
+                "checks": ["validate", "verify"],
+            },
+        )
+        self.assertEqual({j["sbatch"]["partition"] for j in jobs}, {"defq"})
+        self.assertFalse(os.path.exists(self.p("script", "topic", "pipeline_summary.json")))  # only submitted
+        self.assertEqual(set(slurm.run_jobs().values()), {0})
         with open(self.p("script", "topic", "pipeline_summary.json")) as f:
             summary = json.load(f)
         self.assertTrue(summary["passed"], summary["checks"])
