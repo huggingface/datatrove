@@ -1,6 +1,9 @@
-import os.path
+import contextlib
+import os
+import uuid
 from glob import has_magic
 from typing import IO, Callable, TypeAlias
+from urllib.parse import urlparse
 
 from fsspec import AbstractFileSystem
 from fsspec.callbacks import NoOpCallback, TqdmCallback
@@ -9,6 +12,8 @@ from fsspec.implementations.cached import CachingFileSystem
 from fsspec.implementations.dirfs import DirFileSystem
 from fsspec.implementations.local import LocalFileSystem
 from huggingface_hub import HfFileSystem, cached_assets_path
+from huggingface_hub.utils import httpx
+from tqdm import tqdm
 
 from datatrove.utils._import_utils import check_required_dependencies
 from datatrove.utils.logging import logger
@@ -331,7 +336,65 @@ def file_is_local(path: DataFileLike):
     return isinstance(fs, LocalFileSystem)
 
 
-def download_file(remote_path: str, local_path: str, progress: bool = True):
+def _download_http_file(remote_path: str, local_path: str | os.PathLike[str], progress: bool = True) -> None:
+    abs_local_path = os.path.abspath(local_path)
+    parent_dir = os.path.dirname(abs_local_path)
+    os.makedirs(parent_dir, exist_ok=True)
+    desc_name = os.path.basename(urlparse(remote_path).path) or os.path.basename(abs_local_path)
+    tmp_path: str | None = None
+    try:
+        with httpx.stream("GET", remote_path, follow_redirects=True, timeout=60.0) as response:
+            response.raise_for_status()
+            content_length = response.headers.get("content-length")
+            try:
+                total = (
+                    int(content_length)
+                    if content_length is not None and "content-encoding" not in response.headers
+                    else None
+                )
+            except ValueError:
+                total = None
+            tmp_path = os.path.join(parent_dir, f".{os.path.basename(abs_local_path)}.{uuid.uuid4().hex}.part")
+            with (
+                open(tmp_path, "xb") as out_file,
+                tqdm(
+                    total=total,
+                    desc=f"↓ Downloading {desc_name}",
+                    unit="B",
+                    unit_scale=True,
+                    unit_divisor=1024,
+                    miniters=1,
+                    disable=not progress,
+                ) as pbar,
+            ):
+                for chunk in response.iter_bytes(chunk_size=65536):
+                    out_file.write(chunk)
+                    pbar.update(len(chunk))
+        os.replace(tmp_path, abs_local_path)
+    except BaseException:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+        raise
+
+
+def download_file(
+    remote_path: str | os.PathLike[str], local_path: str | os.PathLike[str], progress: bool = True
+) -> None:
+    """Download a file from a remote path to a local path.
+
+    HTTP(S) URLs are streamed directly via ``huggingface_hub.utils.httpx`` so callers do not
+    need ``fsspec[http]`` / ``aiohttp`` installed. All other protocols delegate to ``fsspec``.
+
+    Args:
+        remote_path: Source URL or fsspec path (e.g. ``https://...``, ``hf://...``, ``s3://...``).
+        local_path: Destination local file path.
+        progress: Whether to display a tqdm progress bar.
+    """
+    if isinstance(remote_path, str) and remote_path.lower().startswith(("http://", "https://")):
+        _download_http_file(remote_path, local_path, progress=progress)
+        return
+
     fs, _, paths = get_fs_token_paths(remote_path)
     fs.get_file(
         paths[0],
