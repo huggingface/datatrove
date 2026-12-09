@@ -706,7 +706,9 @@ class TestExampleConfig(unittest.TestCase):
         self.assertEqual(
             (config.tokenizer.bos_id, config.tokenizer.eos_id, config.tokenizer.vocab_size), (1, 2, 256000)
         )
-        self.assertEqual((config.run.executor, config.slurm.tokenize.cpus_per_task), ("local", 8))
+        self.assertEqual(
+            (config.run.executor, config.slurm.partition, config.slurm.tokenize.cpus_per_task), ("slurm", "defq", 8)
+        )
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp)
         slurm = load_config(

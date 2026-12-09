@@ -40,7 +40,7 @@ run:
   workers: -1                          # tasks at the same time per machine (-1 = one per CPU, at most tasks)
   tokenizer_threads: auto              # threads per task, HF and .model (auto = CPUs / workers; slurm: cpus_per_task)
   batch_size: 1000
-  executor: local                      # local | slurm
+  executor: slurm                      # local | slurm
 verify:                                # check .bin/.idx vs parquet, manifests and special ids (split by manifest)
   enabled: true
   tasks: null                          # default: run.tasks, at most 32
@@ -67,13 +67,13 @@ validate:                              # check every document of the final shard
   workers: -1
   skip_rescan: false                   # true: no 2nd full read when combine is off (verify already checks every doc)
 slurm:                                 # used with run.executor: slurm
-  partition: null                      # required, e.g. defq
+  partition: defq                      # required with run.executor: slurm
   time: "24:00:00"                     # default per array task
   cpus_per_task: 4
   mem_per_cpu_gb: 4
   qos: null
   job_name: megatron                   # jobs are megatron_tokenize, megatron_verify, ...
-  venv_path: null                      # e.g. /path/datadrove/.venv/bin/activate (or env_command / condaenv)
+  venv_path: /projects/data/home_backup2/sandipan/Data_Processing/datadrove/.venv/bin/activate   # env the jobs activate
   env_command: null
   condaenv: null
   sbatch_args: {}                      # e.g. {account: my_account, exclude: "node[1-2]"}
