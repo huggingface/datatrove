@@ -11,6 +11,7 @@ from loguru import logger
 
 from datatrove.pipeline.inference.distributed.utils import get_node_rank, is_master_node
 from datatrove.pipeline.inference.types import ServerError
+from datatrove.utils._import_utils import check_required_dependencies
 
 
 if TYPE_CHECKING:
@@ -106,6 +107,8 @@ class InferenceServer(ABC):
             rank: The rank/ID of this server instance, used for port selection
                 and logging.
         """
+        if self._requires_dependencies:
+            check_required_dependencies(self.__class__.__name__, self._requires_dependencies)
         self.config = config
 
         # Server state - using Future instead
@@ -426,7 +429,7 @@ class InferenceServer(ABC):
                             await self._server_monitoring_task
                         # we are done
                         return
-                    except asyncio.CancelledError:
+                    except (asyncio.CancelledError, ImportError):
                         raise
                     except asyncio.TimeoutError:
                         logger.warning(
@@ -446,6 +449,7 @@ class InferenceServer(ABC):
             except Exception as e:
                 if not self._server_ready.done():
                     self._server_ready.set_exception(ServerError(e))
+                await self.server_cleanup()
 
     async def server_cleanup(self) -> None:
         """
@@ -543,9 +547,7 @@ class InferenceServer(ABC):
                 if await self.is_ready():
                     logger.info(f"{self.__class__.__name__} server is ready.")
                     return
-            except ServerError:
-                raise
-            except asyncio.CancelledError:
+            except (ServerError, ImportError, asyncio.CancelledError):
                 raise
             except Exception:
                 pass

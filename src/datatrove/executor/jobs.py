@@ -135,8 +135,9 @@ class JobsPipelineExecutor(PipelineExecutor):
         labels: extra labels attached to each Job.
         token: Hugging Face token. Defaults to the locally saved login. Passed to each Job
             as the ``HF_TOKEN`` secret so it can read/write the logging_dir.
-        secrets: extra secrets passed to each Job (merged with the ``HF_TOKEN`` secret; an
-            ``HF_TOKEN`` key here overrides the resolved token).
+        secrets: extra secrets passed to each Job (merged with the ``HF_TOKEN`` secret; under
+            :meth:`run`, an ``HF_TOKEN`` key must match ``token`` / the local login, whereas
+            :meth:`launch_job` lets it override the workers' ``HF_TOKEN``).
         env: extra environment variables set in each Job (e.g. vLLM/sglang tuning knobs).
             User keys override the executor's defaults (``HF_HUB_DISABLE_PROGRESS_BARS``,
             ``PYTHONUNBUFFERED``); ``DATATROVE_JOB_ARRAY_INDEX`` and ``DATATROVE_JOB_COORDINATOR`` are
@@ -530,7 +531,8 @@ class JobsPipelineExecutor(PipelineExecutor):
 
     def _validate_chain(self):
         """Reject ``depends=`` chains that one supervisor cannot run correctly, before any side effect."""
-        pythons = {stage.python for stage in self._chain()}
+        stages = list(self._chain())
+        pythons = {stage.python for stage in stages}
         if len(pythons) > 1:
             # one supervisor writes every stage's worker pickle with its own interpreter, and dill bytecode
             # does not load across Python versions: the workers would die at unpickle time
@@ -538,7 +540,7 @@ class JobsPipelineExecutor(PipelineExecutor):
                 f"The stages of this depends= chain ask for different python versions ({sorted(pythons)}), "
                 f"but one supervisor pickles them all. Use the same python for every stage."
             )
-        namespaces = {stage.namespace for stage in self._chain()}
+        namespaces = {stage.namespace for stage in stages}
         if len(namespaces) > 1:
             # the live-run check finds a coordinator through the namespace it runs in; with several, a
             # launcher of one stage could miss the coordinator of another that already runs it
@@ -546,6 +548,14 @@ class JobsPipelineExecutor(PipelineExecutor):
                 f"The stages of this depends= chain use different namespaces ({sorted(map(str, namespaces))}). "
                 f"Run every stage in the same namespace."
             )
+        seen_dirs: dict[str, str] = {}
+        for stage in stages:
+            if stage._run_id in seen_dirs:
+                raise ValueError(
+                    f"The stages of this depends= chain share the same logging_dir ({stage.logging_dir.path!r} "
+                    f"for {seen_dirs[stage._run_id]!r} and {stage.job_name!r}). Give each stage its own logging_dir."
+                )
+            seen_dirs[stage._run_id] = stage.job_name
 
     def _resolve_token(self) -> str:
         from huggingface_hub import get_token
@@ -562,11 +572,8 @@ class JobsPipelineExecutor(PipelineExecutor):
         """Secrets of every stage, so the coordinator can hand each stage its own.
 
         They all reach the coordinator as env vars, so one name cannot carry two values — including
-        ``HF_TOKEN``: every stage of a chain must use the same token. A stage's token is its
-        ``HF_TOKEN`` secret if it has one, else ``token=``, else the local login (the ``HF_TOKEN`` env
-        var or ``hf auth login``). The login counts here: inside the coordinator, a stage that relies
-        on it would otherwise pick up whichever explicit token another stage passed. A stage with none
-        of the three has no token of its own and uses the coordinator's.
+        ``HF_TOKEN``: every stage's ``token=`` (or local login) and any ``HF_TOKEN`` secret must agree,
+        because the coordinator Job has only one ``HF_TOKEN``.
         """
         from huggingface_hub import get_token
 
@@ -574,7 +581,12 @@ class JobsPipelineExecutor(PipelineExecutor):
         for stage in self._chain():
             stage_secrets = dict(stage.secrets or {})
             token = stage.token or get_token()
-            if token and "HF_TOKEN" not in stage_secrets:  # an HF_TOKEN secret overrides the token
+            if token and "HF_TOKEN" in stage_secrets and stage_secrets["HF_TOKEN"] != token:
+                raise ValueError(
+                    "Cannot pass a different HF_TOKEN in secrets= than token= (or the local login): "
+                    "the coordinator Job has only one HF_TOKEN. Pass token=... instead, or use launch_job()."
+                )
+            if token and "HF_TOKEN" not in stage_secrets:
                 stage_secrets["HF_TOKEN"] = token
             for key, value in stage_secrets.items():
                 if secrets.setdefault(key, value) != value:
@@ -829,7 +841,14 @@ class JobsPipelineExecutor(PipelineExecutor):
         while running:
             time.sleep(self.poll_interval)
             for job_id in list(running):
-                stage = inspect_job(job_id=job_id, namespace=self.namespace, token=token).status.stage
+                try:
+                    stage = inspect_job(job_id=job_id, namespace=self.namespace, token=token).status.stage
+                except Exception as e:
+                    logger.warning(
+                        f"Could not inspect Job {job_id} (array index {running[job_id]}) ({e!r}); "
+                        f"will retry on next poll."
+                    )
+                    continue
                 if stage not in _TERMINAL_JOB_STAGES:
                     continue
                 idx = running.pop(job_id)
