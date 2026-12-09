@@ -875,6 +875,9 @@ def stage_pipelines(
             chunk_size=val.chunk_size,
             max_docs_per_shard=val.max_docs_per_shard,
             lazy=True,
+            # only the shards this run wrote, listed by the combiner's plan or the tokenizer's manifests
+            manifest_root=None if config.combine.enabled else config.output.idxbin,
+            combine_plan=os.path.join(combined_root(config), "combine_plan.json") if config.combine.enabled else None,
         )
         out.append(("validate", [validator], val.tasks or 32))
     if "checks" in stages:

@@ -32,6 +32,7 @@ import numpy as np
 
 from datatrove.data import DocumentsPipeline
 from datatrove.pipeline.base import PipelineStep
+from datatrove.pipeline.tokens.megatron_combine import manifest_shards
 from datatrove.pipeline.tokens.megatron_tokenizer import _INDEX_HEADER
 from datatrove.utils.logging import logger
 
@@ -198,6 +199,8 @@ class MegatronShardValidator(PipelineStep):
         shard_prefix: str | None = None,
         follow_symlinks: bool = True,
         lazy: bool = False,
+        manifest_root: str | None = None,
+        combine_plan: str | None = None,
     ):
         super().__init__()
         if not 0.0 <= decode_rate <= 1.0:
@@ -222,6 +225,8 @@ class MegatronShardValidator(PipelineStep):
         self.shard_prefix = shard_prefix
         self.follow_symlinks = follow_symlinks
         self.lazy = lazy
+        self.manifest_root = manifest_root
+        self.combine_plan = combine_plan
         self.mode = "fast (numpy only)" if decode_rate <= 0.0 else f"decode {decode_rate * 100:.4g}% of docs"
         self.shards: list[tuple[str, int]] = []
         self.chunks: list[tuple[str, int, int, int]] = []  # prefix, start, end, global offset of the shard
@@ -236,11 +241,12 @@ class MegatronShardValidator(PipelineStep):
         """
         if not os.path.isdir(self.data_root):
             raise ValueError(f"data root is not a directory: {self.data_root}")
-        prefixes = (
-            [os.path.realpath(self.shard_prefix)]
-            if self.shard_prefix
-            else discover_shard_prefixes(self.data_root, self.follow_symlinks)
-        )
+        if self.shard_prefix:
+            prefixes = [os.path.realpath(self.shard_prefix)]
+        elif self.combine_plan or self.manifest_root:
+            prefixes = self._listed_prefixes()
+        else:
+            prefixes = discover_shard_prefixes(self.data_root, self.follow_symlinks)
         if not prefixes:
             raise ValueError(f"no paired *.bin + *.idx shards found under {self.data_root}")
         self.shards = []
@@ -260,6 +266,16 @@ class MegatronShardValidator(PipelineStep):
             for start in range(0, n_docs, self.chunk_size):
                 self.chunks.append((prefix, start, min(start + self.chunk_size, n_docs), offset))
             offset += n_docs
+
+    def _listed_prefixes(self) -> list[str]:
+        """The shards this run wrote, without walking the folder (so files from earlier runs are not validated):
+        the merged shards of ``combine_plan``, else every shard in the tokenizer manifests of ``manifest_root``.
+        Sorted the same way as `discover_shard_prefixes`."""
+        if self.combine_plan:
+            with open(self.combine_plan) as f:
+                return sorted({os.path.realpath(task["output_prefix"]) for task in json.load(f)["tasks"]})
+        # resolve only the root, like discover_shard_prefixes (shards are listed relative to it)
+        return sorted({prefix for _, prefix, *_ in manifest_shards(os.path.realpath(self.manifest_root))})
 
     def _scan(self, shard: IndexedShard, start: int, end: int) -> tuple[list[int], dict] | None:
         """Check documents ``start..end`` of a shard with numpy, all at once.

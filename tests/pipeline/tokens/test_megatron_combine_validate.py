@@ -1127,3 +1127,91 @@ class TestSkipRescan(_PipelineBase):
         )
         executors = build_stage_executors(config)
         self.assertEqual([e.job_name for e in executors], ["megatron_tokenize", "megatron_verify", "megatron_checks"])
+
+
+@require_sentencepiece
+@require_pyarrow
+@require_yaml
+class TestPlanFromManifests(_PipelineBase):
+    """In the pipeline, combine and validate take the shards from the tokenizer's manifests, not a folder walk."""
+
+    def tokenize(self, **sections) -> str:
+        from datatrove.pipeline.tokens.megatron_config import main
+
+        path = self.config(**sections)
+        self.assertEqual(main(["--config", path, "--stage", "tokenize"]), 0)
+        return path
+
+    def add_stale_shard(self):
+        for ext in ("bin", "idx"):  # e.g. left over from an earlier run with other settings
+            shutil.copy(
+                self.p("idx", "topic", "high", f"00000_0000.{ext}"), self.p("idx", "topic", "high", f"stale.{ext}")
+            )
+
+    def test_manifest_records_each_shard(self):
+        from datatrove.pipeline.tokens.megatron_combine import idx_size, manifest_shards
+
+        self.tokenize()
+        shards = manifest_shards(self.p("idx", "topic"))
+        self.assertGreater(len(shards), 3)
+        self.assertEqual(sum(docs for _, _, docs, _, _ in shards), 57)
+        for _, prefix, docs, bin_bytes, has_uuids in shards:
+            self.assertEqual(os.path.getsize(prefix + ".bin"), bin_bytes)
+            self.assertEqual(os.path.getsize(prefix + ".idx"), idx_size(docs))
+            self.assertEqual(os.path.exists(prefix + ".uuids.txt"), has_uuids)
+
+    def test_same_sources_as_the_folder_scan(self):
+        from datatrove.pipeline.tokens.megatron_combine import (
+            config_from_idxbin,
+            discover_sources,
+            sources_from_manifests,
+        )
+
+        self.tokenize()
+        root = self.p("idx", "topic")
+        self.assertEqual(sources_from_manifests(root), discover_sources(config_from_idxbin(root)))
+
+    def test_old_manifests_fall_back_to_the_files(self):
+        from datatrove.pipeline.tokens.megatron_combine import (
+            config_from_idxbin,
+            discover_sources,
+            sources_from_manifests,
+        )
+
+        self.tokenize()
+        root = self.p("idx", "topic")
+        for name in os.listdir(os.path.join(root, "manifests")):
+            path = os.path.join(root, "manifests", name)
+            with open(path) as f:
+                manifest = json.load(f)
+            manifest.pop("save_uuids")
+            for entry in manifest["buckets"].values():
+                entry.pop("shard_documents"), entry.pop("shard_bin_bytes")
+            with open(path, "w") as f:
+                json.dump(manifest, f)
+        self.assertEqual(sources_from_manifests(root), discover_sources(config_from_idxbin(root)))
+
+    def test_stale_shard_is_ignored(self):
+        from datatrove.pipeline.tokens.megatron_config import main
+
+        for combine in (True, False):
+            with self.subTest(combine=combine):
+                shutil.rmtree(self.p("idx"), ignore_errors=True)
+                shutil.rmtree(self.p("pq"), ignore_errors=True)
+                path = self.tokenize(combine={"enabled": combine})
+                self.add_stale_shard()
+                self.assertEqual(main(["--config", path, "--stage", "finish"]), 0)
+                summary = self.summary()
+                self.assertTrue(summary["passed"], summary["checks"])
+                self.assertEqual(summary["checks"]["documents"]["tokenised"], 57)
+                self.assertEqual(summary["validation"]["total_checked"], 57)  # the stale shard is not validated
+                self.assertFalse(any("stale" in p for p in json.dumps(summary["validation"]).split('"')))
+                if combine:
+                    self.assertEqual(summary["checks"]["documents"]["combined"], 57)
+
+    def test_listed_shard_missing_fails(self):
+        from datatrove.pipeline.tokens.megatron_config import main
+
+        path = self.tokenize(combine={"enabled": False})
+        os.remove(self.p("idx", "topic", "high", "00000_0000.idx"))
+        self.assertEqual(main(["--config", path, "--stage", "finish"]), 1)

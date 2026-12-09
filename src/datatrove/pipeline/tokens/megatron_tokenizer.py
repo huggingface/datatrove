@@ -753,6 +753,8 @@ class MegatronTokenizer(PipelineStep):
             b["uuids"] = b["folder"].open(f"{shard}.uuids.txt", "w") if self.save_uuids else None
             b["shard_bytes"] = 0
             b["shards"].append(f"{b['name']}/{shard}")
+            b["shard_documents"].append(0)
+            b["shard_bin_bytes"].append(0)
 
         def close_shard(b: dict) -> None:
             b["file"].close()
@@ -776,6 +778,8 @@ class MegatronTokenizer(PipelineStep):
                     )
                     if self.parquet_folder
                     else None,
+                    "shard_documents": [],
+                    "shard_bin_bytes": [],
                     "documents_written": 0,
                     "documents_skipped": 0,
                     "tokens_written": 0,
@@ -808,6 +812,8 @@ class MegatronTokenizer(PipelineStep):
                         open_shard(b)
                     b["file"].write(np.concatenate(([self.bos_id], ids, [self.eos_id])))
                     b["shard_bytes"] += doc_bytes
+                    b["shard_documents"][-1] += 1
+                    b["shard_bin_bytes"][-1] += doc_bytes
                     if b["uuids"] is not None:
                         b["uuids"].write(f"{doc.id}\n")
                     b["documents_written"] += 1
@@ -831,6 +837,7 @@ class MegatronTokenizer(PipelineStep):
             "token_size": token_size,
             "min_tokens": self.min_tokens,
             "target_shard_bytes": self.target_shard_bytes,
+            "save_uuids": self.save_uuids,
             "buckets": {},
         }
         for bucket_name, b in buckets.items():
@@ -838,6 +845,8 @@ class MegatronTokenizer(PipelineStep):
                 close_shard(b)
             entry = {
                 "shards": b["shards"],
+                "shard_documents": b["shard_documents"],
+                "shard_bin_bytes": b["shard_bin_bytes"],
                 "documents_written": b["documents_written"],
                 "documents_skipped": b["documents_skipped"],
                 "tokens_written": b["tokens_written"],

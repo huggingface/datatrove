@@ -222,20 +222,22 @@ def group_sources(sources: list[SourceShard], target_bytes: int | None) -> list[
     return groups
 
 
-def plan_combine(
-    config: dict, output_root: str, target_size: str | int | None = None, output_basename: str = "merged"
+def plan_from_sources(
+    category_sources: dict[tuple[str, ...], list[SourceShard]],
+    output_root: str,
+    target_size: str | int | None = None,
+    output_basename: str = "merged",
 ) -> list[MergeTask]:
-    """Build the merge tasks for a combiner config (deterministic: same config and files give the same plan).
+    """Group each category's sources into merge tasks (deterministic: same sources give the same plan).
 
     Args:
-        config: the parsed combiner YAML.
+        category_sources: the sources of each category, in order (`discover_sources`, `sources_from_manifests`).
         output_root: root folder of the merged shards.
         target_size: max ``.bin`` size per merged shard (``None`` = one shard per category).
         output_basename: basename of the merged shards.
     """
     target_bytes = parse_size(target_size)
     tasks: list[MergeTask] = []
-    category_sources = discover_sources(config)
     for category in sorted(category_sources):
         label = "_".join(category)
         for group_index, group in enumerate(group_sources(category_sources[category], target_bytes)):
@@ -251,6 +253,82 @@ def plan_combine(
                 )
             )
     return tasks
+
+
+def plan_combine(
+    config: dict, output_root: str, target_size: str | int | None = None, output_basename: str = "merged"
+) -> list[MergeTask]:
+    """Build the merge tasks for a combiner config (deterministic: same config and files give the same plan).
+
+    Args:
+        config: the parsed combiner YAML.
+        output_root: root folder of the merged shards.
+        target_size: max ``.bin`` size per merged shard (``None`` = one shard per category).
+        output_basename: basename of the merged shards.
+    """
+    return plan_from_sources(discover_sources(config), output_root, target_size, output_basename)
+
+
+def idx_size(documents: int) -> int:
+    """Size in bytes of the ``.idx`` of a shard with one sequence per document (header + lengths, pointers, doc
+    indices)."""
+    return 34 + 4 * documents + 8 * documents + 8 * (documents + 1)
+
+
+def manifest_shards(idxbin_root: str) -> list[tuple[str, str, int | None, int | None, bool | None]]:
+    """``(bucket, shard prefix, documents, .bin bytes, has .uuids.txt)`` of every shard the tokenizer's manifests
+    list, in manifest (rank) order. The last three are ``None`` for manifests written before they were recorded."""
+    root = os.path.abspath(idxbin_root)
+    out = []
+    for path in sorted(glob.glob(os.path.join(root, "manifests", "*.json"))):
+        with open(path) as f:
+            manifest = json.load(f)
+        for bucket, entry in manifest["buckets"].items():
+            documents, sizes = entry.get("shard_documents"), entry.get("shard_bin_bytes")
+            for k, shard in enumerate(entry["shards"]):
+                known = documents is not None and sizes is not None and "save_uuids" in manifest
+                out.append(
+                    (
+                        bucket,
+                        os.path.join(root, shard),
+                        documents[k] if known else None,
+                        sizes[k] if known else None,
+                        manifest["save_uuids"] if known else None,
+                    )
+                )
+    return out
+
+
+def sources_from_manifests(idxbin_root: str, name: str | None = None) -> dict[tuple[str, ...], list[SourceShard]]:
+    """The merge sources of a tokenizer output, from its manifests: one category ``<name>/<bucket>`` per bucket, the
+    same as `discover_sources` on `config_from_idxbin`, but without scanning folders or files (sizes come from the
+    manifests), and without shards the manifests do not list (e.g. leftovers of an earlier run).
+
+    Args:
+        idxbin_root: the tokenizer's output folder.
+        name: source name (default: the folder name of ``idxbin_root``).
+    """
+    root = os.path.abspath(idxbin_root)
+    name = safe_name(name or os.path.basename(root))
+    found: dict[tuple[str, ...], dict[str, SourceShard]] = {}
+    for bucket, prefix, documents, bin_bytes, has_uuids in manifest_shards(root):
+        category = (name, safe_name(bucket))
+        if documents is None:  # older manifest: read the sizes from the files
+            source = _source_shard(category, Path(prefix))
+            if source is None:
+                continue
+        else:
+            source = SourceShard(
+                category=category,
+                prefix=prefix,
+                bin_path=f"{prefix}.bin",
+                idx_path=f"{prefix}.idx",
+                bin_bytes=bin_bytes,
+                idx_bytes=idx_size(documents),
+                uuid_path=f"{prefix}.uuids.txt" if has_uuids else None,
+            )
+        found.setdefault(category, {})[source.prefix] = source
+    return {cat: [shards[k] for k in sorted(shards)] for cat, shards in found.items() if shards}
 
 
 def _read_idx_arrays(idx_path: str, multimodal: bool) -> tuple[int, np.ndarray, np.ndarray, np.ndarray | None]:
@@ -568,12 +646,13 @@ class MegatronShardMerger(PipelineStep):
 
     def plan(self, write: bool = False) -> list[MergeTask]:
         """Build the merge tasks from the files on disk (and write ``combine_plan.json`` if ``write``)."""
-        config = (
-            self.data_config
-            if self.data_config is not None
-            else config_from_idxbin(self.idxbin_root, self.source_name)
-        )
-        tasks = plan_combine(config, self.output_root, self.target_size, self.output_basename)
+        if self.data_config is not None:
+            sources = discover_sources(self.data_config)
+        elif glob.glob(os.path.join(self.idxbin_root, "manifests", "*.json")):
+            sources = sources_from_manifests(self.idxbin_root, self.source_name)  # no folder scan
+        else:
+            sources = discover_sources(config_from_idxbin(self.idxbin_root, self.source_name))
+        tasks = plan_from_sources(sources, self.output_root, self.target_size, self.output_basename)
         if write:
             write_plan(
                 os.path.join(self.output_root, "combine_plan.json"), tasks, self.data_config_path, self.target_size
@@ -623,7 +702,13 @@ def combine_results(output_root: str) -> dict:
     by_rank = {r["rank"]: r for _, r in loaded if r.get("world_size") == world}
     results = [result for report in by_rank.values() for result in report["results"]]
     planned = {report["plan_tasks"] for report in by_rank.values()}
-    shards = sorted(glob.glob(os.path.join(output_root, "**", "*.bin"), recursive=True))
+    # the merged shards of this run's plan (not other .bin files that may sit in the folder)
+    shards = sorted(
+        f"{r['output_prefix']}.bin"
+        for r in results
+        if r["status"] in ("ok", "copied_single_source", "skipped_existing")
+        and os.path.exists(f"{r['output_prefix']}.bin")
+    )
     statuses: dict[str, int] = {}
     for r in results:
         statuses[r["status"]] = statuses.get(r["status"], 0) + 1
