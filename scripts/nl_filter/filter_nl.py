@@ -1,11 +1,20 @@
-"""Text parquet/jsonl -> FineWeb filters -> filtered parquet, on Slurm (like examples/fineweb.py, without the text
-extraction and the deduplication). Settings: scripts/configs/filter_nl.yaml.
+"""FineWeb base processing on Slurm: WARC -> filters -> jsonl (examples/fineweb.py, first stage; no deduplication).
 
-    URLFilter -> LanguageFilter -> GopherRepetitionFilter -> GopherQualityFilter -> C4QualityFilter -> FineWebQualityFilter
+    WarcReader -> URLFilter -> Trafilatura -> LanguageFilter -> GopherRepetitionFilter -> GopherQualityFilter
+    -> C4QualityFilter -> FineWebQualityFilter -> JsonlWriter
 
-Output: <output>/kept/*.parquet (input columns + language, language_score), <output>/removed/<n>_<filter>/ (dropped
-documents), <output>/logs/stats.json (counts per filter, written by the stats job after the filter job).
-Run it on a login node; it returns once the jobs are submitted.
+Every filter writes the documents it drops to its own folder, so nothing is lost:
+
+    <output>/output/                   kept documents (jsonl.gz)
+    <output>/removed/1_url/            dropped by URLFilter
+    <output>/removed/2_non_english/    dropped by LanguageFilter, one folder per language
+    <output>/removed/3_gopher_rep/     dropped by GopherRepetitionFilter
+    <output>/removed/4_gopher_qual/    dropped by GopherQualityFilter
+    <output>/removed/5_c4/             dropped by C4QualityFilter
+    <output>/removed/6_fineweb_qual/   dropped by FineWebQualityFilter
+    <output>/logs/                     datatrove logs; logs/stats.json = documents in/out per step
+
+Settings: scripts/configs/filter_nl.yaml. Run it on the login node (it only submits the Slurm job):
 
     python scripts/nl_filter/filter_nl.py --config scripts/configs/filter_nl.yaml
 """
@@ -15,6 +24,7 @@ import argparse
 import yaml
 
 from datatrove.executor.slurm import SlurmPipelineExecutor
+from datatrove.pipeline.extractors import Trafilatura
 from datatrove.pipeline.filters import (
     C4QualityFilter,
     FineWebQualityFilter,
@@ -23,62 +33,58 @@ from datatrove.pipeline.filters import (
     LanguageFilter,
     URLFilter,
 )
-from datatrove.pipeline.readers import JsonlReader, ParquetReader
-from datatrove.pipeline.writers import JsonlWriter, ParquetWriter
+from datatrove.pipeline.readers import WarcReader
+from datatrove.pipeline.writers.jsonl import JsonlWriter
 
 
-def build_executor(cfg: dict) -> SlurmPipelineExecutor:
-    inp, out, flt, slurm = cfg["input"], cfg["output"].rstrip("/"), cfg["filters"], cfg["slurm"]
-    id_key, text_key = inp.get("id_key", "uuid"), inp.get("text_key", "text")
+def build_executor(config: dict) -> SlurmPipelineExecutor:
+    out = config["output"].rstrip("/")
+    removed = f"{out}/removed"
+    slurm = config["slurm"]
 
-    def removed(name):  # where a filter writes the documents it drops
-        return JsonlWriter(f"{out}/removed/{name}") if cfg.get("write_removed", True) else None
-
-    def to_row(self, doc):  # kept parquet: the input columns again (ready for examples/megatron_tokenize)
-        return {id_key: doc.id, text_key: doc.text, **doc.metadata}
-
-    reader = ParquetReader if inp.get("format", "parquet") == "parquet" else JsonlReader
-    filters = {
-        "url": lambda: URLFilter(exclusion_writer=removed("1_url")),
-        "language": lambda: LanguageFilter(
-            languages=flt.get("languages", ["en"]),
-            language_threshold=flt.get("language_threshold", 0.65),
-            exclusion_writer=removed("2_language"),
-        ),
-        "gopher_repetition": lambda: GopherRepetitionFilter(exclusion_writer=removed("3_gopher_rep")),
-        "gopher_quality": lambda: GopherQualityFilter(exclusion_writer=removed("4_gopher_qual")),
-        "c4": lambda: C4QualityFilter(filter_no_terminal_punct=False, exclusion_writer=removed("5_c4")),
-        "fineweb_quality": lambda: FineWebQualityFilter(exclusion_writer=removed("6_fineweb_qual")),
-    }
     return SlurmPipelineExecutor(
-        job_name=slurm.get("job_name", "nl_filter"),
+        job_name=slurm["job_name"],
         pipeline=[
-            reader(
-                inp["path"],
-                glob_pattern=inp.get("glob", "**/*.parquet"),
-                text_key=text_key,
-                id_key=id_key,
-                limit=inp.get("limit", -1),
+            WarcReader(
+                config["input"]["path"],
+                glob_pattern=config["input"]["glob"],
+                limit=config["input"]["limit"],
             ),
-            *[make() for name, make in filters.items() if flt.get(name, True)],
-            ParquetWriter(f"{out}/kept", output_filename="${rank}.parquet", adapter=to_row),
+            URLFilter(exclusion_writer=JsonlWriter(f"{removed}/1_url")),
+            Trafilatura(favour_precision=True),
+            LanguageFilter(
+                languages=config["languages"],
+                exclusion_writer=JsonlWriter(
+                    f"{removed}/2_non_english",
+                    output_filename="${language}/${rank}.jsonl.gz",  # one folder per language
+                ),
+            ),
+            GopherRepetitionFilter(exclusion_writer=JsonlWriter(f"{removed}/3_gopher_rep")),
+            GopherQualityFilter(exclusion_writer=JsonlWriter(f"{removed}/4_gopher_qual")),
+            C4QualityFilter(
+                filter_no_terminal_punct=False,
+                exclusion_writer=JsonlWriter(f"{removed}/5_c4"),
+            ),
+            FineWebQualityFilter(exclusion_writer=JsonlWriter(f"{removed}/6_fineweb_qual")),
+            JsonlWriter(f"{out}/output"),
         ],
         tasks=slurm["tasks"],
-        workers=slurm.get("workers", -1),
-        cpus_per_task=slurm.get("cpus_per_task", 2),
-        mem_per_cpu_gb=slurm.get("mem_per_cpu_gb", 4),
+        workers=slurm["workers"],
+        time=slurm["time"],
         partition=slurm["partition"],
-        time=slurm.get("time", "24:00:00"),
-        venv_path=slurm.get("venv_path"),
+        cpus_per_task=slurm["cpus_per_task"],
+        mem_per_cpu_gb=slurm["mem_per_cpu_gb"],
+        venv_path=slurm["venv_path"],
         logging_dir=f"{out}/logs",
     )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--config", required=True)
+    parser.add_argument("--config", required=True, help="YAML config, e.g. scripts/configs/filter_nl.yaml")
     with open(parser.parse_args().config) as f:
-        build_executor(yaml.safe_load(f)).run()
+        config = yaml.safe_load(f)
+    build_executor(config).run()
 
 
 if __name__ == "__main__":
