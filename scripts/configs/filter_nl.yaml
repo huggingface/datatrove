@@ -1,0 +1,29 @@
+# FineWeb filters (no dedup): text parquet -> filtered parquet. Run on the login node (it only submits the jobs):
+#   python scripts/nl_filter/filter_nl.py --config scripts/configs/filter_nl.yaml
+input:
+  path: /data/text/my_topic            # folder with the text files
+  format: parquet                      # parquet | jsonl
+  glob: "**/*.parquet"
+  text_key: text
+  id_key: uuid                         # a "url" column is needed for the url filter
+  limit: -1                            # max documents per task (testing)
+output: /data/filtered/my_topic        # kept/, removed/, logs/ (use a new folder per run)
+write_removed: true                    # write dropped documents to <output>/removed/<n>_<filter>/
+filters:                               # true = run it (FineWeb order and settings)
+  url: true                            # false for data without a url column
+  language: true
+  languages: [en]
+  language_threshold: 0.65
+  gopher_repetition: true
+  gopher_quality: true
+  c4: true
+  fineweb_quality: true
+slurm:
+  tasks: 140                           # <= number of input files; keep it fixed to resume a run
+  workers: -1                          # array tasks at the same time (-1 = no limit)
+  cpus_per_task: 2
+  mem_per_cpu_gb: 4
+  partition: defq
+  time: "24:00:00"
+  job_name: nl_filter
+  venv_path: /projects/data/datasets/code_data/sai_rupesh/datatrove/.venv/bin/activate
