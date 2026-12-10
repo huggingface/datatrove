@@ -5,12 +5,14 @@ import os
 import random
 import socket
 from abc import ABC, abstractmethod
+from itertools import chain
 from typing import TYPE_CHECKING
 
 from loguru import logger
 
 from datatrove.pipeline.inference.distributed.utils import get_node_rank, is_master_node
 from datatrove.pipeline.inference.types import ServerError
+from datatrove.utils._import_utils import check_required_dependencies
 
 
 if TYPE_CHECKING:
@@ -106,6 +108,11 @@ class InferenceServer(ABC):
             rank: The rank/ID of this server instance, used for port selection
                 and logging.
         """
+        required_dependencies = list(
+            chain.from_iterable(t.__dict__.get("_requires_dependencies", []) for t in type(self).mro())
+        )
+        if required_dependencies:
+            check_required_dependencies(self.__class__.__name__, required_dependencies)
         self.config = config
 
         # Server state - using Future instead
@@ -426,7 +433,7 @@ class InferenceServer(ABC):
                             await self._server_monitoring_task
                         # we are done
                         return
-                    except asyncio.CancelledError:
+                    except (asyncio.CancelledError, ImportError):
                         raise
                     except asyncio.TimeoutError:
                         logger.warning(
@@ -444,8 +451,13 @@ class InferenceServer(ABC):
                 )
                 raise ServerError(error_msg)
             except Exception as e:
-                if not self._server_ready.done():
-                    self._server_ready.set_exception(ServerError(e))
+                try:
+                    await self.server_cleanup()
+                except Exception as cleanup_err:
+                    logger.warning(f"Cleanup after {self.__class__.__name__} startup failure failed: {cleanup_err!r}")
+                finally:
+                    if not self._server_ready.done():
+                        self._server_ready.set_exception(ServerError(e))
 
     async def server_cleanup(self) -> None:
         """
@@ -543,9 +555,7 @@ class InferenceServer(ABC):
                 if await self.is_ready():
                     logger.info(f"{self.__class__.__name__} server is ready.")
                     return
-            except ServerError:
-                raise
-            except asyncio.CancelledError:
+            except (ServerError, ImportError, asyncio.CancelledError):
                 raise
             except Exception:
                 pass

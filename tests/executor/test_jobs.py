@@ -1130,15 +1130,67 @@ class TestJobsExecutor(unittest.TestCase):
         self.assertEqual(set(_probes()), {"A-0", "A-1", "B-0", "B-1", "C-0"})
 
     def test_chain_accepts_a_token_passed_as_an_hf_token_secret(self):
-        """An ``HF_TOKEN`` secret overrides a stage's token=, so it is what the chain is compared on."""
+        """A stage with no token= and no local login can supply the matching token via ``secrets['HF_TOKEN']``."""
         a, b, c = _three_stage_chain("token-secret")
-        a.token = "hf_overridden"
+        a.token = None
         a.secrets = {"SECRET_A": "value-a", "HF_TOKEN": "hf_chaintoken"}
         hub = _make_chain_hub()
         with _no_local_login():
             _run_with_hub(c, hub)
         self.assertEqual(set(_probes()), {"A-0", "A-1", "B-0", "B-1", "C-0"})
         self.assertEqual({job["hf_token_secret"] for job in hub[2].values()}, {"hf_chaintoken"})
+
+    def test_run_rejects_mismatched_hf_token_secret(self):
+        """Passing a different ``secrets['HF_TOKEN']`` than ``token=`` or the local login raises before submitting."""
+        fake_run, submitted = _make_record_only_fake()
+        log_dir = get_datafolder("memory://jobs-v011/token-vs-secret")
+
+        explicit = JobsPipelineExecutor(
+            pipeline=[_EmitBlock()],
+            tasks=1,
+            logging_dir=log_dir,
+            token="hf_submit",
+            secrets={"HF_TOKEN": "hf_worker"},
+            job_name="stage_explicit",
+            poll_interval=0,
+        )
+        with _no_local_login(), patch("huggingface_hub.run_uv_job", fake_run):
+            with self.assertRaisesRegex(ValueError, "stage_explicit.*HF_TOKEN") as cm1:
+                explicit.run()
+        self.assertNotIn("hf_submit", str(cm1.exception))
+        self.assertNotIn("hf_worker", str(cm1.exception))
+
+        from_login = JobsPipelineExecutor(
+            pipeline=[_EmitBlock()],
+            tasks=1,
+            logging_dir=log_dir,
+            secrets={"HF_TOKEN": "hf_worker"},
+            job_name="stage_login",
+        )
+        with patch("huggingface_hub.get_token", lambda: "hf_login"), patch("huggingface_hub.run_uv_job", fake_run):
+            with self.assertRaisesRegex(ValueError, "stage_login.*HF_TOKEN") as cm2:
+                from_login.run()
+        self.assertNotIn("hf_login", str(cm2.exception))
+        self.assertNotIn("hf_worker", str(cm2.exception))
+
+        self.assertEqual(submitted, [])
+
+        # launch_job() keeps v0.10.1 behavior: token= calls the Hub API while secrets['HF_TOKEN'] overrides worker env
+        fake_run_local, fake_inspect_local, _ = _make_fake_jobs(explicit)
+        seen_calls: list[tuple[str | None, str | None]] = []
+
+        def recording_run(*args, token=None, secrets=None, **kwargs):
+            seen_calls.append((token, (secrets or {}).get("HF_TOKEN")))
+            return fake_run_local(*args, token=token, secrets=secrets, **kwargs)
+
+        with (
+            _no_local_login(),
+            patch("huggingface_hub.run_uv_job", side_effect=recording_run),
+            patch("huggingface_hub.inspect_job", side_effect=fake_inspect_local),
+            patch("huggingface_hub.list_jobs", _fake_list_jobs()),
+        ):
+            self.assertTrue(explicit.launch_job())
+        self.assertEqual(seen_calls, [("hf_submit", "hf_worker")])
 
     def test_chain_accepts_a_token_on_the_launched_stage_only_without_a_login(self):
         """A stage with no token= and no local login has no second token: it uses the coordinator's."""
@@ -1434,6 +1486,250 @@ class TestJobsExecutor(unittest.TestCase):
         log_dir = get_datafolder("memory://jobs-coordinator/env-reserved")
         with self.assertRaises(ValueError):
             JobsPipelineExecutor(pipeline=[_EmitBlock()], tasks=1, logging_dir=log_dir, env={COORDINATOR_ENV_VAR: "1"})
+
+    def test_transient_inspect_job_error_keeps_polling(self):
+        """A single transient Hub error from inspect_job must not kill the supervisor and orphan workers."""
+        log_dir = get_datafolder("memory://jobs-v011/transient-inspect")
+        executor = JobsPipelineExecutor(
+            pipeline=[_EmitBlock()],
+            tasks=2,
+            logging_dir=log_dir,
+            token="hf_faketoken",
+            poll_interval=0,
+        )
+        fake_run, fake_inspect, _ = _make_fake_jobs(executor)
+        inspect_calls = {"count": 0}
+
+        def flaky_inspect(*, job_id, **kwargs):
+            inspect_calls["count"] += 1
+            if inspect_calls["count"] == 1:
+                raise ConnectionError("502 Bad Gateway")
+            return fake_inspect(job_id=job_id, **kwargs)
+
+        with (
+            patch("huggingface_hub.run_uv_job", side_effect=fake_run) as mock_run,
+            patch("huggingface_hub.inspect_job", side_effect=flaky_inspect),
+        ):
+            succeeded = executor.launch_job()
+
+        self.assertTrue(succeeded)
+        self.assertEqual(mock_run.call_count, 2)
+        self.assertGreaterEqual(inspect_calls["count"], 3)
+        self.assertTrue(log_dir.isfile("stats.json"))
+        self.assertEqual(executor.get_incomplete_ranks(), [])
+
+    def test_inspect_job_fast_fails_on_client_http_and_attribute_errors(self):
+        """Permanent 4xx Hub errors (except 408/429) and response AttributeError must not retry."""
+        from types import SimpleNamespace
+
+        from huggingface_hub.errors import HfHubHTTPError
+
+        for status_code in (401, 403, 404):
+            log_dir = get_datafolder(f"memory://jobs-v011/http-{status_code}")
+            executor = JobsPipelineExecutor(
+                pipeline=[_EmitBlock()],
+                tasks=1,
+                logging_dir=log_dir,
+                token="hf_faketoken",
+                poll_interval=0,
+            )
+            fake_run, _, _ = _make_fake_jobs(executor)
+            inspect_calls = {"count": 0}
+
+            def fail_http(*, job_id, _code=status_code, _calls=inspect_calls, **kwargs):
+                _calls["count"] += 1
+                raise HfHubHTTPError(
+                    f"HTTP {_code}", response=SimpleNamespace(status_code=_code, headers={}, request=None)
+                )
+
+            with (
+                patch("huggingface_hub.run_uv_job", side_effect=fake_run),
+                patch("huggingface_hub.inspect_job", side_effect=fail_http),
+                self.assertRaises(HfHubHTTPError),
+            ):
+                executor.launch_job()
+            self.assertEqual(inspect_calls["count"], 1, f"HTTP {status_code} should fail immediately")
+
+        # Transient 429 and 502 retry and recover without resubmitting
+        for status_code in (429, 502):
+            log_dir = get_datafolder(f"memory://jobs-v011/http-retry-{status_code}")
+            executor = JobsPipelineExecutor(
+                pipeline=[_EmitBlock()],
+                tasks=1,
+                logging_dir=log_dir,
+                token="hf_faketoken",
+                poll_interval=0,
+            )
+            fake_run, fake_inspect, _ = _make_fake_jobs(executor)
+            inspect_calls = {"count": 0}
+
+            def flaky_http(*, job_id, _code=status_code, _inspect=fake_inspect, _calls=inspect_calls, **kwargs):
+                _calls["count"] += 1
+                if _calls["count"] == 1:
+                    raise HfHubHTTPError(
+                        f"HTTP {_code}", response=SimpleNamespace(status_code=_code, headers={}, request=None)
+                    )
+                return _inspect(job_id=job_id, **kwargs)
+
+            with (
+                patch("huggingface_hub.run_uv_job", side_effect=fake_run) as mock_run,
+                patch("huggingface_hub.inspect_job", side_effect=flaky_http),
+            ):
+                self.assertTrue(executor.launch_job())
+            self.assertEqual(mock_run.call_count, 1)
+            self.assertEqual(inspect_calls["count"], 2)
+
+        # Malformed response AttributeError propagates immediately
+        log_dir = get_datafolder("memory://jobs-v011/inspect-attr-error")
+        executor = JobsPipelineExecutor(
+            pipeline=[_EmitBlock()],
+            tasks=1,
+            logging_dir=log_dir,
+            token="hf_faketoken",
+            poll_interval=0,
+        )
+        fake_run, _, _ = _make_fake_jobs(executor)
+        inspect_calls = {"count": 0}
+
+        def bad_response(*, job_id, **kwargs):
+            inspect_calls["count"] += 1
+            return SimpleNamespace()
+
+        with (
+            patch("huggingface_hub.run_uv_job", side_effect=fake_run),
+            patch("huggingface_hub.inspect_job", side_effect=bad_response),
+            self.assertRaises(AttributeError),
+        ):
+            executor.launch_job()
+        self.assertEqual(inspect_calls["count"], 1)
+
+        # Programming TypeError raised inside inspect_job itself also propagates immediately
+        log_dir_type = get_datafolder("memory://jobs-v011/inspect-type-error")
+        executor_type = JobsPipelineExecutor(
+            pipeline=[_EmitBlock()],
+            tasks=1,
+            logging_dir=log_dir_type,
+            token="hf_faketoken",
+            poll_interval=0,
+        )
+        fake_run_type, _, _ = _make_fake_jobs(executor_type)
+        type_calls = {"count": 0}
+
+        def raise_type_error(*, job_id, **kwargs):
+            type_calls["count"] += 1
+            raise TypeError("unexpected kwarg")
+
+        with (
+            patch("huggingface_hub.run_uv_job", side_effect=fake_run_type),
+            patch("huggingface_hub.inspect_job", side_effect=raise_type_error),
+            self.assertRaises(TypeError),
+        ):
+            executor_type.launch_job()
+        self.assertEqual(type_calls["count"], 1)
+
+    def test_inspect_job_consecutive_failure_cap_and_reset(self):
+        """Repeated transient inspect_job errors abort at the cap, while a successful poll resets the streak."""
+        from types import SimpleNamespace
+
+        # 2 failures -> 1 RUNNING poll (resets streak) -> 2 failures -> COMPLETED succeeds when cap is 3
+        log_dir = get_datafolder("memory://jobs-v011/inspect-cap-reset")
+        executor = JobsPipelineExecutor(
+            pipeline=[_EmitBlock()],
+            tasks=1,
+            logging_dir=log_dir,
+            token="hf_faketoken",
+            poll_interval=0,
+        )
+        fake_run, fake_inspect, _ = _make_fake_jobs(executor)
+        sequence = iter(
+            [
+                ConnectionError("blip 1"),
+                ConnectionError("blip 2"),
+                SimpleNamespace(status=SimpleNamespace(stage="RUNNING")),
+                ConnectionError("blip 3"),
+                ConnectionError("blip 4"),
+            ]
+        )
+
+        def recovering_inspect(*, job_id, **kwargs):
+            nxt = next(sequence, None)
+            if isinstance(nxt, Exception):
+                raise nxt
+            if nxt is not None:
+                return nxt
+            return fake_inspect(job_id=job_id, **kwargs)
+
+        with (
+            patch("datatrove.executor.jobs._MAX_INSPECT_FAILURES", 3),
+            patch("huggingface_hub.run_uv_job", side_effect=fake_run) as mock_run,
+            patch("huggingface_hub.inspect_job", side_effect=recovering_inspect),
+        ):
+            self.assertTrue(executor.launch_job())
+        self.assertEqual(mock_run.call_count, 1)
+
+        # 3 consecutive failures raises instead of hanging forever
+        log_dir2 = get_datafolder("memory://jobs-v011/inspect-cap-abort")
+        executor2 = JobsPipelineExecutor(
+            pipeline=[_EmitBlock()],
+            tasks=1,
+            logging_dir=log_dir2,
+            token="hf_faketoken",
+            poll_interval=0,
+        )
+        fake_run2, _, _ = _make_fake_jobs(executor2)
+        inspect_calls = {"count": 0}
+
+        def always_down(*, job_id, **kwargs):
+            inspect_calls["count"] += 1
+            raise ConnectionError("Hub down")
+
+        with (
+            patch("datatrove.executor.jobs._MAX_INSPECT_FAILURES", 3),
+            patch("huggingface_hub.run_uv_job", side_effect=fake_run2),
+            patch("huggingface_hub.inspect_job", side_effect=always_down),
+            self.assertRaises(ConnectionError),
+        ):
+            executor2.launch_job()
+        self.assertEqual(inspect_calls["count"], 3)
+
+        # Counters are tracked per job_id: 2 failures each across 2 concurrent Jobs (4 total) still recovers under cap=3
+        log_dir3 = get_datafolder("memory://jobs-v011/inspect-cap-per-job")
+        executor3 = JobsPipelineExecutor(
+            pipeline=[_EmitBlock()],
+            tasks=2,
+            logging_dir=log_dir3,
+            token="hf_faketoken",
+            poll_interval=0,
+        )
+        fake_run3, fake_inspect3, _ = _make_fake_jobs(executor3)
+        per_job_calls: dict[str, int] = {}
+
+        def two_blips_per_job(*, job_id, **kwargs):
+            per_job_calls[job_id] = per_job_calls.get(job_id, 0) + 1
+            if per_job_calls[job_id] <= 2:
+                raise ConnectionError(f"blip {per_job_calls[job_id]} on {job_id}")
+            return fake_inspect3(job_id=job_id, **kwargs)
+
+        with (
+            patch("datatrove.executor.jobs._MAX_INSPECT_FAILURES", 3),
+            patch("huggingface_hub.run_uv_job", side_effect=fake_run3) as mock_run3,
+            patch("huggingface_hub.inspect_job", side_effect=two_blips_per_job),
+        ):
+            self.assertTrue(executor3.launch_job())
+        self.assertEqual(mock_run3.call_count, 2)
+        self.assertEqual(set(per_job_calls.values()), {3})
+
+    def test_chain_with_duplicate_logging_dir_is_rejected(self):
+        """Stages sharing a logging_dir collide on completions/ and labels, silently skipping downstream work."""
+        a, b, c = _three_stage_chain("dup-logging-dir")
+        c.logging_dir = a.logging_dir
+        fake_run, submitted = _make_record_only_fake()
+        with patch("huggingface_hub.run_uv_job", fake_run):
+            with self.assertRaisesRegex(ValueError, "logging_dir"):
+                c.run()
+            with self.assertRaisesRegex(ValueError, "logging_dir"):
+                c.launch_job()
+        self.assertEqual(submitted, [])
 
 
 if __name__ == "__main__":

@@ -30,6 +30,8 @@ COORDINATOR_ENV_VAR = "DATATROVE_JOB_COORDINATOR"
 # Mirror of huggingface_hub._jobs_api.TERMINAL_JOB_STAGES, duplicated to avoid importing a private symbol.
 _TERMINAL_JOB_STAGES = ("COMPLETED", "ERROR", "CANCELED", "DELETED")
 _SUCCESS_JOB_STAGE = "COMPLETED"
+# Consecutive transient inspect_job failures tolerated per Job before aborting (~5 min at default 15s poll).
+_MAX_INSPECT_FAILURES = 20
 
 
 def _owns_label(run_id: str) -> str:
@@ -135,8 +137,9 @@ class JobsPipelineExecutor(PipelineExecutor):
         labels: extra labels attached to each Job.
         token: Hugging Face token. Defaults to the locally saved login. Passed to each Job
             as the ``HF_TOKEN`` secret so it can read/write the logging_dir.
-        secrets: extra secrets passed to each Job (merged with the ``HF_TOKEN`` secret; an
-            ``HF_TOKEN`` key here overrides the resolved token).
+        secrets: extra secrets passed to each Job (merged with the ``HF_TOKEN`` secret; under
+            :meth:`run`, an ``HF_TOKEN`` key must match ``token`` / the local login, whereas
+            :meth:`launch_job` lets it override the workers' ``HF_TOKEN``).
         env: extra environment variables set in each Job (e.g. vLLM/sglang tuning knobs).
             User keys override the executor's defaults (``HF_HUB_DISABLE_PROGRESS_BARS``,
             ``PYTHONUNBUFFERED``); ``DATATROVE_JOB_ARRAY_INDEX`` and ``DATATROVE_JOB_COORDINATOR`` are
@@ -530,7 +533,8 @@ class JobsPipelineExecutor(PipelineExecutor):
 
     def _validate_chain(self):
         """Reject ``depends=`` chains that one supervisor cannot run correctly, before any side effect."""
-        pythons = {stage.python for stage in self._chain()}
+        stages = list(self._chain())
+        pythons = {stage.python for stage in stages}
         if len(pythons) > 1:
             # one supervisor writes every stage's worker pickle with its own interpreter, and dill bytecode
             # does not load across Python versions: the workers would die at unpickle time
@@ -538,7 +542,7 @@ class JobsPipelineExecutor(PipelineExecutor):
                 f"The stages of this depends= chain ask for different python versions ({sorted(pythons)}), "
                 f"but one supervisor pickles them all. Use the same python for every stage."
             )
-        namespaces = {stage.namespace for stage in self._chain()}
+        namespaces = {stage.namespace for stage in stages}
         if len(namespaces) > 1:
             # the live-run check finds a coordinator through the namespace it runs in; with several, a
             # launcher of one stage could miss the coordinator of another that already runs it
@@ -546,6 +550,14 @@ class JobsPipelineExecutor(PipelineExecutor):
                 f"The stages of this depends= chain use different namespaces ({sorted(map(str, namespaces))}). "
                 f"Run every stage in the same namespace."
             )
+        seen_dirs: dict[str, str] = {}
+        for stage in stages:
+            if stage._run_id in seen_dirs:
+                raise ValueError(
+                    f"The stages of this depends= chain share the same logging_dir ({stage.logging_dir.path!r} "
+                    f"for {seen_dirs[stage._run_id]!r} and {stage.job_name!r}). Give each stage its own logging_dir."
+                )
+            seen_dirs[stage._run_id] = stage.job_name
 
     def _resolve_token(self) -> str:
         from huggingface_hub import get_token
@@ -562,11 +574,8 @@ class JobsPipelineExecutor(PipelineExecutor):
         """Secrets of every stage, so the coordinator can hand each stage its own.
 
         They all reach the coordinator as env vars, so one name cannot carry two values — including
-        ``HF_TOKEN``: every stage of a chain must use the same token. A stage's token is its
-        ``HF_TOKEN`` secret if it has one, else ``token=``, else the local login (the ``HF_TOKEN`` env
-        var or ``hf auth login``). The login counts here: inside the coordinator, a stage that relies
-        on it would otherwise pick up whichever explicit token another stage passed. A stage with none
-        of the three has no token of its own and uses the coordinator's.
+        ``HF_TOKEN``: every stage's ``token=`` (or local login) and any ``HF_TOKEN`` secret must agree,
+        because the coordinator Job has only one ``HF_TOKEN``.
         """
         from huggingface_hub import get_token
 
@@ -574,7 +583,13 @@ class JobsPipelineExecutor(PipelineExecutor):
         for stage in self._chain():
             stage_secrets = dict(stage.secrets or {})
             token = stage.token or get_token()
-            if token and "HF_TOKEN" not in stage_secrets:  # an HF_TOKEN secret overrides the token
+            if token and "HF_TOKEN" in stage_secrets and stage_secrets["HF_TOKEN"] != token:
+                raise ValueError(
+                    f"Stage {stage.job_name!r} passes a different HF_TOKEN in secrets= than token= (or the local "
+                    "login): the coordinator Job has only one HF_TOKEN. Use one token via token=... (without a "
+                    "different HF_TOKEN in secrets=), or use launch_job()."
+                )
+            if token and "HF_TOKEN" not in stage_secrets:
                 stage_secrets["HF_TOKEN"] = token
             for key, value in stage_secrets.items():
                 if secrets.setdefault(key, value) != value:
@@ -814,10 +829,12 @@ class JobsPipelineExecutor(PipelineExecutor):
         Returns the array indices that still failed after ``max_retries``.
         """
         from huggingface_hub import inspect_job
+        from huggingface_hub.errors import HfHubHTTPError
 
         pending: deque[int] = deque(range(nb_jobs))
         running: dict[str, int] = {}  # job_id -> array_index
         retries: dict[int, int] = {}
+        inspect_failures: dict[str, int] = {}
         failed: list[int] = []
 
         def fill():
@@ -829,7 +846,34 @@ class JobsPipelineExecutor(PipelineExecutor):
         while running:
             time.sleep(self.poll_interval)
             for job_id in list(running):
-                stage = inspect_job(job_id=job_id, namespace=self.namespace, token=token).status.stage
+                try:
+                    job = inspect_job(job_id=job_id, namespace=self.namespace, token=token)
+                except Exception as e:
+                    if isinstance(e, (AttributeError, TypeError)):
+                        raise
+                    code = getattr(getattr(e, "response", None), "status_code", None)
+                    if (
+                        isinstance(e, HfHubHTTPError)
+                        and code is not None
+                        and 400 <= code < 500
+                        and code not in (408, 429)
+                    ):
+                        raise
+                    inspect_failures[job_id] = inspect_failures.get(job_id, 0) + 1
+                    if inspect_failures[job_id] >= _MAX_INSPECT_FAILURES:
+                        logger.error(
+                            f"Could not inspect Job {job_id} (array index {running[job_id]}) "
+                            f"{_MAX_INSPECT_FAILURES} times in a row ({e!r}); aborting supervision. "
+                            f"Worker Job(s) may still be running: {', '.join(running)}."
+                        )
+                        raise
+                    logger.warning(
+                        f"Could not inspect Job {job_id} (array index {running[job_id]}) "
+                        f"({inspect_failures[job_id]}/{_MAX_INSPECT_FAILURES}, {e!r}); will retry on next poll."
+                    )
+                    continue
+                inspect_failures.pop(job_id, None)
+                stage = job.status.stage
                 if stage not in _TERMINAL_JOB_STAGES:
                     continue
                 idx = running.pop(job_id)
