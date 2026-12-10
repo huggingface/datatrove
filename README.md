@@ -415,7 +415,8 @@ The extended [inference_chunked.py](examples/inference/inference_chunked.py) scr
 For long-running inference jobs, you can use `InferenceProgressMonitor` to periodically update a HuggingFace dataset card with a progress bar and ETA. After inference completes, `InferenceDatasetCardGenerator` creates a final dataset card with statistics.
 
 ```python
-from datatrove.pipeline.inference import InferenceDatasetCardParams, InferenceProgressMonitor, InferenceDatasetCardGenerator
+from datatrove.pipeline.inference.dataset_card_generator import InferenceDatasetCardGenerator, InferenceDatasetCardParams
+from datatrove.pipeline.inference.progress_monitor import InferenceProgressMonitor
 
 params = InferenceDatasetCardParams(
     output_repo_id="your-username/output-dataset",
@@ -544,7 +545,7 @@ Each resulting stat is saved in a separate file with following structure: `outpu
 
 Each such file is a `MetricStatsDict` object, which you can easily load using:
 ```python
-from datatrove.pipeline.stats.summary_stats import MetricStatsDict
+from datatrove.utils.stats import MetricStatsDict
 import json
 stats = MetricStatsDict.from_dict(json.load(open("fqdn/length/metric.json")))
 
