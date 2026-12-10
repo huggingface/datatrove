@@ -1487,7 +1487,7 @@ class TestLinkSingleSourceConfig(_PipelineBase):
 @require_pyarrow
 @require_yaml
 class TestExampleScript(_PipelineBase):
-    """examples/megatron_tokenize/tokenize_megatron.py (Slurm job arrays wired by hand) gives the same files as the
+    """scripts/megatron_tokenize/tokenize_megatron.py (Slurm job arrays wired by hand) gives the same files as the
     YAML run."""
 
     def test_same_output_as_the_yaml_pipeline(self):
@@ -1497,7 +1497,7 @@ class TestExampleScript(_PipelineBase):
         from datatrove.pipeline.tokens.megatron_config import main
 
         script = os.path.join(
-            os.path.dirname(__file__), "..", "..", "..", "examples", "megatron_tokenize", "tokenize_megatron.py"
+            os.path.dirname(__file__), "..", "..", "..", "scripts", "megatron_tokenize", "tokenize_megatron.py"
         )
         import sentencepiece as spm
 

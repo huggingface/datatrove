@@ -698,7 +698,7 @@ class TestExampleConfig(unittest.TestCase):
         from datatrove.pipeline.tokens.megatron_config import build_stage_executors, load_config
 
         path = os.path.join(
-            os.path.dirname(__file__), "..", "..", "..", "examples", "megatron_tokenize", "config.yaml"
+            os.path.dirname(__file__), "..", "..", "..", "scripts", "megatron_tokenize", "config.yaml"
         )
         config = load_config(path, check_paths=False)
         self.assertEqual(config.tokenizer.backend, "auto")

@@ -555,7 +555,7 @@ LocalPipelineExecutor(
 ).run()
 ```
 
-The same run from a YAML config ([example](examples/megatron_tokenize/config.yaml)): one command runs
+The same run from a YAML config ([example](scripts/megatron_tokenize/config.yaml)): one command runs
 tokenize → verify → combine (optional) → validate → checks and ends with `RESULT: PASS` or `FAIL`
 (`<idxbin>/pipeline_summary.json`). With `run.executor: slurm` every stage is submitted as a Slurm job array
 (`SlurmPipelineExecutor`) that starts once the stages it reads from succeeded (verify and combine run at the same
@@ -570,7 +570,7 @@ Quick start from a clone of this repository:
 1. Install: `pip install -e ".[tokenization]"` (sentencepiece 0.2.1, tokenizers, pyarrow, pyyaml).
 2. Get the tokenizer file: it is not part of the repository. Use the SentencePiece `.model` or the HuggingFace
    `tokenizer.json` your model was trained with, and check it with `tokenizer.sha256` if needed.
-3. Copy [config.yaml](examples/megatron_tokenize/config.yaml) and set `input.path`, `output.idxbin`,
+3. Copy [config.yaml](scripts/megatron_tokenize/config.yaml) and set `input.path`, `output.idxbin`,
    `output.parquet` (or `null`) and `tokenizer.path`. Check it with `--check` (loads the tokenizer, runs nothing).
 4. Run it (commands above). Exit code 0 = PASS (on Slurm: jobs submitted), 1 = a check failed, 2 = bad config.
 
@@ -601,8 +601,8 @@ Options worth knowing:
   new `output.idxbin` (or delete the old one) when the settings change.
 
 The same pipeline written with the blocks directly (one executor per stage, like the other examples):
-[tokenize_megatron.py](examples/megatron_tokenize/tokenize_megatron.py); edit the settings at its top and run it with
-`python examples/megatron_tokenize/tokenize_megatron.py`. It gives the same files as the YAML run.
+[tokenize_megatron.py](scripts/megatron_tokenize/tokenize_megatron.py); edit the settings at its top and run it with
+`python scripts/megatron_tokenize/tokenize_megatron.py`. It gives the same files as the YAML run.
 
 The steps can also be run on their own:
 ```bash

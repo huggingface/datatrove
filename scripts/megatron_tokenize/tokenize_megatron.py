@@ -10,8 +10,8 @@ Stages, each one SlurmPipelineExecutor (one Slurm job array):
 verify and combine both start when tokenize ends, validate waits for combine, checks waits for verify and validate.
 Run it on a login node; it returns once the jobs are submitted. The same pipeline from a YAML file: config.yaml here.
 
-    python examples/megatron_tokenize/tokenize_megatron.py                      # settings below
-    python examples/megatron_tokenize/tokenize_megatron.py --input /data/text --idxbin /data/idxbin --tasks 280
+    python scripts/megatron_tokenize/tokenize_megatron.py                      # settings below
+    python scripts/megatron_tokenize/tokenize_megatron.py --input /data/text --idxbin /data/idxbin --tasks 280
 """
 
 import argparse
