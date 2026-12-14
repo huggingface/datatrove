@@ -41,11 +41,12 @@ main_processing_executor = SlurmPipelineExecutor(
         URLFilter(exclusion_writer=JsonlWriter(f"{FILTERING_OUTPUT_PATH}/removed/1_url/{DUMP_TO_PROCESS}")),
         Trafilatura(favour_precision=True),
         LanguageFilter(
+            languages=["en"],
             exclusion_writer=JsonlWriter(
                 f"{FILTERING_OUTPUT_PATH}/2_non_english/",
                 output_filename="${language}/" + DUMP_TO_PROCESS + "/${rank}.jsonl.gz",
                 # folder structure: language/dump/file
-            )
+            ),
         ),
         GopherRepetitionFilter(
             exclusion_writer=JsonlWriter(f"{FILTERING_OUTPUT_PATH}/removed/3_gopher_rep/{DUMP_TO_PROCESS}")
