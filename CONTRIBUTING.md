@@ -17,6 +17,9 @@ datatrove is a tool for processing web-scale data with pipelines that people act
 handle every possible input or configuration. We would rather keep the code small and readable than guard against
 cases nobody hits.
 
+See [DESIGN.md](DESIGN.md) for which modules are actively maintained, which reference blocks are frozen, and what
+belongs in user code.
+
 We are most interested in:
 
 - bugs you hit while running a real pipeline: wrong output, a crash, lost or duplicated documents;
@@ -26,6 +29,7 @@ We are most interested in:
 
 We usually decline:
 
+- new pipeline blocks, wrappers, extras, or standalone workflows that can live cleanly in user code (see [DESIGN.md](DESIGN.md));
 - edge cases found by reading the code or by an automated analysis that no one has hit in practice, such as unusual
   argument combinations, or empty or malformed inputs that a real pipeline would not produce;
 - extra validation, defensive checks or tests for situations that cannot occur in normal use;
@@ -83,4 +87,4 @@ make quality   # ruff check + format on changed files
 make test      # or: pytest -sv ./tests/
 ```
 
-See [AGENTS.md](AGENTS.md) for code style and the conventions for new pipeline blocks.
+See [AGENTS.md](AGENTS.md) for code style and repository conventions.
