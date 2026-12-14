@@ -488,7 +488,9 @@ class MinhashDedupBuckets(PipelineStep):
                                     *v.sig,
                                 )
                             )
-                    last = v
+                    # In index-only mode, keep matching the rest of the band against the historical signature.
+                    if not self.only_dedup_in_index or last is None or last.sig != v.sig or not last.is_from_index():
+                        last = v
                     next_sig = next(sig_readers[v.reader_id], None)
                     if next_sig:
                         assert next_sig >= v, f"Next sig sort error. {next_sig=} < {v=}"
