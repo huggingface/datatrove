@@ -204,6 +204,7 @@ class TestReport(OpsTestCase):
         shutil.rmtree(f"{self.tmp}/out/logs/cc/b1/dedup")
         report, _ = self.ops.build_report(self.config, "cmd")
         self.assertIn("| launch | 0/1 | 1 unfinished (running or failed) |", report)
+        self.assertIn("- not started yet (waiting in the queue, or cancelled): `launch` (1)", report)
 
     def test_nothing_left_after_dedup_is_zero(self):
         """a batch whose pages were all duplicates: final 0, not unknown"""

@@ -566,11 +566,17 @@ def build_report(config: dict, command: str) -> tuple[str, dict]:
 
     if unfinished:
         lines += ["", "## Unfinished tasks", ""]
+        waiting = []  # tasks that have not started: waiting for their turn (or their job was cancelled)
         for name, job in unfinished.items():
-            for task in job["unfinished"][:20]:
-                lines.append(f"- `{name}` task {task['rank']}: {task['last_error'] or 'no log yet'} ({task['log']})")
-            if len(job["unfinished"]) > 20:
-                lines.append(f"- `{name}`: {len(job['unfinished']) - 20} more")
+            started = [task for task in job["unfinished"] if task["log"]]
+            if len(started) < len(job["unfinished"]):
+                waiting.append(f"`{name}` ({len(job['unfinished']) - len(started)})")
+            for task in started[:20]:
+                lines.append(f"- `{name}` task {task['rank']}: {task['last_error']} ({task['log']})")
+            if len(started) > 20:
+                lines.append(f"- `{name}`: {len(started) - 20} more")
+        if waiting:
+            lines.append(f"- not started yet (waiting in the queue, or cancelled): {', '.join(waiting)}")
         lines += [
             "",
             "If the jobs are no longer in `squeue`, retry with the same command (finished tasks are skipped):",
