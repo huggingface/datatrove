@@ -1,7 +1,7 @@
 """
-This file runs the filtering of FineWeb 2 (https://huggingface.co/datasets/HuggingFaceFW/fineweb-2) for all languages
-at once (code: https://github.com/huggingface/fineweb-2), then removes near-duplicates in each language. It is Run 1
-(processing) of the EKA pipeline; Run 2 is scripts/megatron_tokenize/tokenize_megatron.py.
+Run 1 (processing) of the EKA pipeline, for all languages at once: filtering as in FineWeb 2
+(https://github.com/huggingface/fineweb-2), then deduplication in each language. Run 2 is
+scripts/megatron_tokenize/tokenize_megatron.py.
 
 Input: <root>/raw/<SOURCE>/ (input.type web: WARC files, the html goes through Trafilatura; non_web: jsonl or
 parquet that already holds plain text, which skips the URL filter and Trafilatura). Data comes in batches: every run
@@ -10,45 +10,66 @@ and sources never overwrite or skip each other (folders: see scripts/nl_filter/p
 
 1. filter job: we get the text of every page and find its language with GlotLID; every page goes through the
    filters of its own language, with the thresholds of scripts/configs/fineweb2_languages/<language>_<script>.yml
-   (english uses the FineWeb filters); final touches: ftfy, pii removal (emails, ips, phone numbers), table artifacts
-   -> filtered/<SOURCE>/<run_name>/<language>/*.parquet   (output/... directly if dedup is off)
-2. dedup: for every language, MinHash deduplication as in FineWeb-2 (4 Slurm jobs, each one waits for the one
-   before it). With dedup.incremental, the batch is also deduplicated against every earlier batch: the MinHash
-   index minhash_index/<language>/ keeps the signatures of all batches so far (and gets this batch's)
-                                                                 -> output/<SOURCE>/<language>/<run_name>/*.parquet
-   Run the batches one after the other: two batches deduplicated at the same time do not see each other.
+   (english uses the FineWeb filters); ftfy, table artifacts       -> filtered/<SOURCE>/<run_name>/<language>/
+2. dedup, for every language (small Slurm jobs, each one waits for the one before it):
+   url_1, url_2     pages with the same URL: the longest one is kept (web only)
+   exact_1, exact_2 pages with exactly the same text
+   minhash_1..4     near-duplicates (FineWeb-2 MinHash settings), then pii removal (emails, ips, phone numbers)
+   index            adds this batch's URL and text hashes to url_index/ and exact_index/
+   With dedup.incremental every step also matches against all earlier batches (and sources): minhash_index/,
+   url_index/, exact_index/                                    -> doc_extractor/<SOURCE>/<language>/<run_name>/
+3. finish job (after all of them): writes the batch report and releases the dedup lock.
 
-Run it on the login node, it only submits the Slurm jobs (the dedup jobs wait for the filter job):
+One command, run on the login node (it only submits Slurm jobs):
     python scripts/nl_filter/filter_nl_multilingual.py --config scripts/configs/filter_nl_multilingual.yaml
+With languages: null the languages are only known after the filter job: a small launch job runs then and submits
+the dedup jobs itself (dedup.launcher: true; this needs sbatch on the compute nodes). If it cannot, set
+dedup.launcher: false and run, after the filter job, the same command with --dedup-only.
+Re-running the same command resumes the batch: finished tasks are skipped.
+
+Batches are deduplicated one at a time: a batch takes the lock <output>/dedup.lock and its finish job releases it
+when everything is done. A second batch is refused meanwhile (--force takes the lock anyway).
 Before submitting it checks the config and the cluster (input files, language configs, venv, output folder, GlotLID
-model, partition and nodes) and saves a manifest (config, code version, package versions, input files) in
+model, partition and nodes, lock) and saves a manifest (config, code version, package versions, input files) in
 logs/<SOURCE>/<run_name>/. Only the checks: --check.
-With languages: null (all languages) the languages are only known once the filter job is done: then run, after it,
-    python scripts/nl_filter/filter_nl_multilingual.py --config ... --dedup-only
 Batch report (jobs, unfinished tasks with their errors, pages kept and dropped per language and reason), at any
 time:  python scripts/nl_filter/filter_nl_multilingual.py --config ... --report
     -> logs/<SOURCE>/<run_name>/report.md, and a line per batch in history.jsonl
 
-Next: scripts/megatron_tokenize/tokenize_megatron.py --per-folder --id-key id --quality-key none
-    --input <output>/output/<SOURCE> --idxbin ...   (one Megatron dataset per language and batch)
+Next (Run 2): scripts/megatron_tokenize/tokenize_megatron.py --per-folder --id-key id --quality-key none
+    --input <output>/doc_extractor/<SOURCE> --idxbin ...   (one Megatron dataset per language and batch)
 
 Needs the word tokenizers of all languages: uv pip install -e ".[io,processing,multilingual]"
 """
 
 import argparse
 import os
+import shutil
 import sys
 
 import yaml
 from loguru import logger
 
 from datatrove.executor.slurm import SlurmPipelineExecutor
-from datatrove.pipeline.dedup import MinhashDedupCluster, MinhashDedupFilter, MinhashDedupSignature
+from datatrove.pipeline.dedup import (
+    ExactDedupBuildIndex,
+    ExactDedupConfig,
+    ExactDedupFilter,
+    ExactDedupSignature,
+    ExactFindDedups,
+    MinhashDedupCluster,
+    MinhashDedupFilter,
+    MinhashDedupSignature,
+    document_text,
+    document_url,
+    text_length_priority,
+)
 from datatrove.pipeline.dedup.minhash import MinhashConfig, MinhashDedupBuckets
 from datatrove.pipeline.extractors import Trafilatura
 from datatrove.pipeline.filters import LanguageFilter, PerLanguageFilter, URLFilter
 from datatrove.pipeline.formatters import FTFYFormatter, PhoneFormatter, PIIFormatter, SymbolLinesFormatter
 from datatrove.pipeline.readers import JsonlReader, ParquetReader, WarcReader
+from datatrove.pipeline.run_command import RunCommand
 from datatrove.pipeline.writers import JsonlWriter, ParquetWriter
 from datatrove.utils.hashing import HashConfig
 
@@ -56,11 +77,15 @@ from datatrove.utils.hashing import HashConfig
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # pipeline_ops.py sits next to this file
 from pipeline_ops import (  # noqa: E402
     WEB,
+    acquire_lock,
+    add_job_ids,
     batch_paths,
+    build_report,
     index_name,
     input_folder,
     input_glob,
     preflight,
+    release_lock,
     run_name,
     source_name,
     source_type,
@@ -73,6 +98,12 @@ from pipeline_ops import (  # noqa: E402
 MINHASH = MinhashConfig(
     hash_config=HashConfig(hash_fc="xxhash", precision=64), num_buckets=14, hashes_per_bucket=8, n_grams=5
 )
+HASH = HashConfig(hash_fc="xxhash", precision=64)
+# only_dedup_in_index=False: duplicates inside this batch are removed too, not only those of the earlier batches
+URL_DEDUP = ExactDedupConfig(  # same URL: the longest page is kept
+    content_getter=document_url, document_priority=text_length_priority, hash_config=HASH, only_dedup_in_index=False
+)
+TEXT_DEDUP = ExactDedupConfig(content_getter=document_text, hash_config=HASH, only_dedup_in_index=False)
 PLACEHOLDER = "placeholder.parquet"  # empty file, see add_placeholders
 
 
@@ -94,6 +125,27 @@ def dedup_enabled(config: dict) -> bool:
 def incremental(config: dict) -> bool:
     """Deduplicate against the earlier batches too (default: yes)."""
     return config.get("dedup", {}).get("incremental", True)
+
+
+def url_dedup_enabled(config: dict) -> bool:
+    """URL dedup: web pages only (other sources have no URL). dedup.url: false turns it off."""
+    return source_type(config) == WEB and config.get("dedup", {}).get("url", True)
+
+
+def exact_dedup_enabled(config: dict) -> bool:
+    return config.get("dedup", {}).get("exact", True)
+
+
+def pii_steps(config: dict) -> list:
+    """PII removal: emails and IP addresses, and phone numbers (Indian mobiles and landlines, any number with a +
+    country code; pii.phones: false = off). Runs on the final pages: after dedup, or in the filter job without it."""
+    return [PIIFormatter(), *([PhoneFormatter()] if config.get("pii", {}).get("phones", True) else [])]
+
+
+def job_python(config: dict) -> str:
+    """The python of the venv the jobs activate (for the launch and finish jobs)."""
+    venv = config["slurm"].get("venv_path")
+    return os.path.join(os.path.dirname(venv), "python") if venv else sys.executable
 
 
 def build_reader(config: dict) -> list:
@@ -133,7 +185,7 @@ def build_executor(config: dict) -> SlurmPipelineExecutor:
     removed = paths["removed"]
     if dedup_enabled(config):  # filtered/<SOURCE>/<run>/<language>/<rank>.parquet
         kept, kept_name = paths["filtered"], "${language}_${language_script}/${rank}.parquet"
-    else:  # no dedup: straight to output/<SOURCE>/<language>/<run>/<rank>.parquet
+    else:  # no dedup: straight to doc_extractor/<SOURCE>/<language>/<run>/<rank>.parquet
         kept, kept_name = paths["output"], "${language}_${language_script}/" + run + "/${rank}.parquet"
 
     return SlurmPipelineExecutor(
@@ -156,9 +208,8 @@ def build_executor(config: dict) -> SlurmPipelineExecutor:
                 ),
             ),
             FTFYFormatter(),  # fix encoding issues. Important in a multilingual setting
-            PIIFormatter(),  # remove PII: emails and IP addresses
-            # phone numbers (Indian mobiles and landlines, any number with a + country code). pii.phones: false = off
-            *([PhoneFormatter()] if config.get("pii", {}).get("phones", True) else []),
+            # with dedup, pii removal runs after it (on the final pages): see build_dedup_executors
+            *([] if dedup_enabled(config) else pii_steps(config)),
             SymbolLinesFormatter(symbols_to_remove=["|"], replace_char="\n"),  # fix trafilatura table artifacts
             ParquetWriter(kept, output_filename=kept_name),  # one folder per language
         ],
@@ -174,37 +225,120 @@ def build_executor(config: dict) -> SlurmPipelineExecutor:
 def build_dedup_executors(
     config: dict, language: str, depends: SlurmPipelineExecutor | None = None
 ) -> list[SlurmPipelineExecutor]:
-    """MinHash dedup of one language (FineWeb-2 settings): filtered/<SOURCE>/<run>/<language>/ ->
-    output/<SOURCE>/<language>/<run>/.
-    The 4 jobs: signatures -> buckets -> clusters -> remove the duplicates; each waits for the one before.
-    With dedup.incremental, the buckets job also matches against minhash_index/<language>/ (all earlier batches)
-    and adds this batch's signatures to it."""
+    """Dedup of one language: filtered/<SOURCE>/<run>/<language>/ -> doc_extractor/<SOURCE>/<language>/<run>/.
+
+    Jobs, each waits for the one before it (logs in logs/<SOURCE>/<run>/dedup/<language>/<job>/):
+        url_1_signatures, url_2_find       same URL (web only), the longest page is kept
+        exact_1_signatures, exact_2_find   same text
+        minhash_1_signatures .. minhash_4_filter   near-duplicates (FineWeb-2), then pii removal, then the output
+        index                              (incremental) adds this batch to url_index/ and exact_index/
+    The jobs that read the pages all read filtered/<language>/ with the same number of tasks, and drop the
+    duplicates found so far again (cheap: only ids are loaded), so a task's documents are numbered the same way in
+    every job. Dropped pages are written once: removed/<SOURCE>/<run>/{url_dedup,exact_dedup,near_dedup}/<language>/.
+    With dedup.incremental, every step also matches against the earlier batches (minhash_index/, url_index/,
+    exact_index/ of this language)."""
     paths, slurm, dedup, run = batch_paths(config), config["slurm"], config["dedup"], run_name(config)
-    filtered, minhash = f"{paths['filtered']}/{language}", f"{paths['minhash']}/{language}"
-    logs = f"{paths['logs']}/{language}"
+    filtered, work = f"{paths['filtered']}/{language}", f"{paths['minhash']}/{language}"
+    logs, removed = f"{paths['logs']}/dedup/{language}", paths["removed"]
     name = f"{slurm['job_name']}_{source_name(config)}_{run}_{language}"
-    # the same number of tasks for jobs 1 and 4: they must read the files in the same way
-    tasks = {"tasks": slurm["tasks"], "time": slurm["time"], "mem_per_cpu_gb": slurm["mem_per_cpu_gb"]}
+    finders = dedup.get("exact_finder_tasks", 1)  # tasks of the url_2/exact_2 jobs (one hash range each)
+    use_index = incremental(config)
+    # the same number of tasks for every job that reads the pages: they must read the files in the same way
+    per_file = {
+        "tasks": slurm["tasks"],
+        "time": slurm["time"],
+        "cpus_per_task": slurm["cpus_per_task"],
+        "mem_per_cpu_gb": slurm["mem_per_cpu_gb"],
+    }
+    finder = {"tasks": finders, "time": slurm["time"], "cpus_per_task": 1, "mem_per_cpu_gb": slurm["mem_per_cpu_gb"]}
+
+    def job(short: str, folder: str, pipeline: list, after: SlurmPipelineExecutor | None, **resources):
+        return SlurmPipelineExecutor(
+            job_name=f"{name}_{short}",
+            pipeline=pipeline,
+            logging_dir=f"{logs}/{folder}",
+            depends=after,
+            **resources,
+            **slurm_args(config),
+        )
 
     def reader():
         return ParquetReader(filtered, glob_pattern="*.parquet")
 
-    signatures = SlurmPipelineExecutor(  # 1. a MinHash signature for every page
-        job_name=f"{name}_mh1",
-        pipeline=[
+    def find(kind: str, dedup_config: ExactDedupConfig):
+        index = {"index_folder": f"{paths[kind + '_index']}/{language}", "skip_index_name": index_name(config)}
+        return ExactFindDedups(
+            data_folder=f"{work}/{kind}/signatures",
+            output_folder=f"{work}/{kind}/duplicates",
+            config=dedup_config,
+            **(index if use_index else {}),
+        )
+
+    # the exact dedup steps found so far: (kind, config, reason). Re-applied in the later jobs
+    found: list[tuple[str, ExactDedupConfig, str]] = []
+    written: set[str] = set()  # reasons whose dropped pages are already written
+
+    def drop_found() -> list:
+        steps = []
+        for kind, dedup_config, reason in found:
+            writer = None
+            if reason not in written:
+                writer = JsonlWriter(
+                    f"{removed}/{reason}/{language}", output_filename="${rank}.jsonl", compression=None
+                )
+                written.add(reason)
+            steps.append(
+                ExactDedupFilter(data_folder=f"{work}/{kind}/duplicates", config=dedup_config, exclusion_writer=writer)
+            )
+        return steps
+
+    jobs, last, index_steps = [], depends, []
+    for kind, dedup_config, reason, enabled in (
+        ("url", URL_DEDUP, "url_dedup", url_dedup_enabled(config)),
+        ("exact", TEXT_DEDUP, "exact_dedup", exact_dedup_enabled(config)),
+    ):
+        if not enabled:
+            continue
+        signatures = job(
+            f"{kind}1",
+            f"{kind}_1_signatures",
+            [
+                reader(),
+                *drop_found(),
+                ExactDedupSignature(f"{work}/{kind}/signatures", config=dedup_config, finder_workers=finders),
+            ],
+            last,
+            **per_file,
+        )
+        last = job(f"{kind}2", f"{kind}_2_find", [find(kind, dedup_config)], signatures, **finder)
+        jobs += [signatures, last]
+        found.append((kind, dedup_config, reason))
+        index_steps.append(
+            ExactDedupBuildIndex(
+                f"{work}/{kind}/signatures",
+                f"{paths[kind + '_index']}/{language}",
+                index_name=index_name(config),
+                config=dedup_config,
+            )
+        )
+
+    minhash = f"{work}/minhash"
+    signatures = job(  # 1. a MinHash signature for every page
+        "mh1",
+        "minhash_1_signatures",
+        [
             reader(),
+            *drop_found(),
             # language: the word splitter used to make the n-grams
             MinhashDedupSignature(output_folder=f"{minhash}/signatures", config=MINHASH, language=language),
         ],
-        cpus_per_task=slurm["cpus_per_task"],
-        logging_dir=f"{logs}/minhash_1_signatures",
-        depends=depends,
-        **tasks,
-        **slurm_args(config),
+        last,
+        **per_file,
     )
-    buckets = SlurmPipelineExecutor(  # 2. pairs of near-duplicate pages, bucket by bucket
-        job_name=f"{name}_mh2",
-        pipeline=[
+    buckets = job(  # 2. pairs of near-duplicate pages, bucket by bucket
+        "mh2",
+        "minhash_2_buckets",
+        [
             MinhashDedupBuckets(
                 input_folder=f"{minhash}/signatures",
                 output_folder=f"{minhash}/buckets",
@@ -215,64 +349,113 @@ def build_dedup_executors(
                         "only_dedup_in_index": False,  # also duplicates inside this batch
                         "create_index_name": index_name(config),  # add this batch to the index
                     }
-                    if incremental(config)
+                    if use_index
                     else {}
                 ),
             )
         ],
+        signatures,
         tasks=MINHASH.num_buckets * dedup["tasks_per_bucket"],
         time=slurm["time"],
         cpus_per_task=dedup["bucket_cpus_per_task"],
         mem_per_cpu_gb=slurm["mem_per_cpu_gb"],
-        logging_dir=f"{logs}/minhash_2_buckets",
-        depends=signatures,
-        **slurm_args(config),
     )
-    clusters = SlurmPipelineExecutor(  # 3. group the duplicates, choose the pages to remove (one task)
-        job_name=f"{name}_mh3",
-        pipeline=[
+    clusters = job(  # 3. group the duplicates, choose the pages to remove (one task)
+        "mh3",
+        "minhash_3_clusters",
+        [
             MinhashDedupCluster(
                 input_folder=f"{minhash}/buckets", output_folder=f"{minhash}/remove_ids", config=MINHASH
             )
         ],
+        buckets,
         tasks=1,
         time=dedup["cluster_time"],
         cpus_per_task=dedup["cluster_cpus_per_task"],
         mem_per_cpu_gb=dedup["cluster_mem_per_cpu_gb"],  # all duplicate pairs of the language are in memory
-        logging_dir=f"{logs}/minhash_3_clusters",
-        depends=buckets,
-        **slurm_args(config),
     )
-    remove = SlurmPipelineExecutor(  # 4. drop the duplicates, write the result
-        job_name=f"{name}_mh4",
-        pipeline=[
+    remove = job(  # 4. drop the duplicates, remove pii, write the result
+        "mh4",
+        "minhash_4_filter",
+        [
             reader(),
+            *drop_found(),
             MinhashDedupFilter(
                 input_folder=f"{minhash}/remove_ids",
                 exclusion_writer=JsonlWriter(
-                    f"{paths['removed']}/dedup/{language}", output_filename="${rank}.jsonl", compression=None
+                    f"{removed}/near_dedup/{language}", output_filename="${rank}.jsonl", compression=None
                 ),
             ),
+            *pii_steps(config),
             ParquetWriter(f"{paths['output']}/{language}/{run}"),
         ],
-        cpus_per_task=slurm["cpus_per_task"],
-        logging_dir=f"{logs}/minhash_4_filter",
-        depends=clusters,
-        **tasks,
+        clusters,
+        **per_file,
+    )
+    jobs += [signatures, buckets, clusters, remove]
+    if use_index and index_steps:  # after the find jobs: this batch must not match itself
+        jobs.append(
+            job("index", "index", index_steps, last, tasks=1, time=slurm["time"], cpus_per_task=1, mem_per_cpu_gb=4)
+        )
+    return jobs
+
+
+def build_launch_executor(config: dict, config_path: str, filter_job: SlurmPipelineExecutor) -> SlurmPipelineExecutor:
+    """With languages: null: a one-task job that runs after the filter job and submits the dedup jobs of every
+    language it found (this script with --dedup-only). Needs sbatch on the compute nodes."""
+    paths, slurm = batch_paths(config), config["slurm"]
+    command = [job_python(config), os.path.abspath(__file__), "--config", os.path.abspath(config_path), "--dedup-only"]
+    return SlurmPipelineExecutor(
+        job_name=f"{slurm['job_name']}_{source_name(config)}_{run_name(config)}_launch",
+        pipeline=[RunCommand(command, timeout=3600)],
+        tasks=1,
+        time="01:00:00",
+        cpus_per_task=1,
+        mem_per_cpu_gb=4,
+        logging_dir=f"{paths['logs']}/launch",
+        depends=filter_job,
         **slurm_args(config),
     )
-    return [signatures, buckets, clusters, remove]
 
 
-def build_executors(config: dict, dedup_languages: list[str] | None = None) -> list[SlurmPipelineExecutor]:
-    """Every Slurm job in the order they run: the filter job, then the 4 dedup jobs of each language
-    (config languages, or dedup_languages). With dedup_languages, only the dedup jobs (the filter job is done)."""
+def build_finish_executor(config: dict, config_path: str, job_ids: list[str]) -> SlurmPipelineExecutor:
+    """A one-task job that runs when all the given jobs have ended (done or failed): writes the batch report and,
+    if every job is done, releases the dedup lock (this script with --finish)."""
+    paths, slurm = batch_paths(config), config["slurm"]
+    command = [job_python(config), os.path.abspath(__file__), "--config", os.path.abspath(config_path), "--finish"]
+    finish_logs = f"{paths['logs']}/finish"
+    done = os.path.join(finish_logs, "completions")
+    if os.path.isdir(done):  # it runs again on every (re)submit: the report must be written again
+        shutil.rmtree(done)
+    return SlurmPipelineExecutor(
+        job_name=f"{slurm['job_name']}_{source_name(config)}_{run_name(config)}_finish",
+        pipeline=[RunCommand(command, timeout=3600)],
+        tasks=1,
+        time="01:00:00",
+        cpus_per_task=1,
+        mem_per_cpu_gb=4,
+        logging_dir=finish_logs,
+        depends_job_id=":".join(job_ids) or None,
+        run_on_dependency_fail=True,  # afterany: also when a job failed, so the report shows it
+        **slurm_args(config),
+    )
+
+
+def build_executors(
+    config: dict, dedup_languages: list[str] | None = None, config_path: str | None = None
+) -> list[SlurmPipelineExecutor]:
+    """Every Slurm job in the order they run (the finish job is added by main, once the others have job ids).
+
+    dedup_languages given: only their dedup jobs (the filter job is done). Otherwise: the filter job, then the dedup
+    jobs of the config languages; with languages: null, the launch job instead (dedup.launcher, needs config_path)."""
     if dedup_languages is not None:
         return [ex for language in dedup_languages for ex in build_dedup_executors(config, language)]
     executors = [build_executor(config)]
     if dedup_enabled(config) and config["languages"]:
         for language in config["languages"]:
             executors += build_dedup_executors(config, language, depends=executors[0])
+    elif dedup_enabled(config) and config["dedup"].get("launcher", True) and config_path:
+        executors.append(build_launch_executor(config, config_path, executors[0]))
     return executors
 
 
@@ -286,7 +469,7 @@ def add_placeholders(executors: list[SlurmPipelineExecutor]) -> None:
 
     empty = pa.table({"text": pa.array([], pa.string()), "id": pa.array([], pa.string())})
     for executor in executors:
-        reader = executor.pipeline[0]
+        reader = executor.pipeline[0] if executor.pipeline else None
         if isinstance(reader, ParquetReader):
             with reader.data_folder.open(PLACEHOLDER, "wb") as f:
                 pq.write_table(empty, f)
@@ -314,6 +497,32 @@ def check(config: dict) -> bool:
     return not errors
 
 
+def languages_found(config: dict) -> list[str]:
+    """The language folders the filter job wrote (filtered/<SOURCE>/<run>/<language>/)."""
+    filtered = batch_paths(config)["filtered"]
+    if not os.path.isdir(filtered):
+        raise SystemExit(f"{filtered} does not exist: run the filter job of this batch first")
+    return sorted(d for d in os.listdir(filtered) if os.path.isdir(os.path.join(filtered, d)))
+
+
+def filter_done(config: dict) -> bool:
+    """Are all the tasks of the filter job done?"""
+    logs = os.path.join(batch_paths(config)["logs"], "filter")
+    done = os.path.join(logs, "completions")
+    return os.path.isdir(done) and len(os.listdir(done)) >= config["slurm"]["tasks"]
+
+
+def finish(config: dict, command: str) -> None:
+    """The finish job: write the report; release the dedup lock if every job of the batch is done."""
+    path = write_report(config, command)
+    status = build_report(config, command)[1]["status"]
+    if status == "complete":
+        if release_lock(config):
+            logger.info("batch complete: dedup lock released")
+    else:
+        logger.warning(f"batch incomplete: the dedup lock is kept. See {path}, then re-run: {command}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
@@ -327,6 +536,8 @@ def main() -> None:
     )
     action.add_argument("--check", action="store_true", help="only run the checks, submit nothing")
     action.add_argument("--report", action="store_true", help="write the batch report, submit nothing")
+    action.add_argument("--finish", action="store_true", help=argparse.SUPPRESS)  # run by the finish job
+    parser.add_argument("--force", action="store_true", help="take the dedup lock even if another batch holds it")
     args = parser.parse_args()
     config = load_config(args.config)
     try:
@@ -334,38 +545,63 @@ def main() -> None:
         source_type(config)
     except ValueError as e:
         raise SystemExit(str(e)) from None
-    command = f"python {' '.join(sys.argv)}"
+    # the command to submit (or resume) this batch, shown in the report
+    command = f"python {os.path.abspath(__file__)} --config {os.path.abspath(args.config)}"
 
     if args.report:
-        print(open(write_report(config, command.replace(" --report", ""))).read())
+        print(open(write_report(config, command)).read())
+        return
+    if args.finish:
+        finish(config, command)
         return
     if not check(config):
         raise SystemExit("not submitted: fix the errors above")
     if args.check:
         return
 
+    if dedup_enabled(config) and incremental(config):  # one batch deduplicates at a time
+        ok, message = acquire_lock(config, force=args.force)
+        if not ok:
+            raise SystemExit(f"not submitted: {message}")
+        logger.info(message)
+
     dedup_languages = None
     if args.dedup_only:
         if not dedup_enabled(config):
             raise SystemExit("--dedup-only needs dedup.enabled: true")
-        filtered = paths["filtered"]
-        if not os.path.isdir(filtered):
-            raise SystemExit(f"{filtered} does not exist: run the filter job of this batch first")
-        dedup_languages = sorted(d for d in os.listdir(filtered) if os.path.isdir(os.path.join(filtered, d)))
+        dedup_languages = languages_found(config)
     elif dedup_enabled(config) and not config["languages"]:
-        logger.info("languages: null: the dedup jobs are not submitted now. When the filter job is done, run this")
-        logger.info("again with --dedup-only to deduplicate every language it found.")
-    manifest = write_manifest(config, args.config, "dedup" if args.dedup_only else "filter")
+        if filter_done(config):  # resuming: the languages are known, submit their dedup jobs from here
+            dedup_languages = languages_found(config)
+            logger.info(f"filter job done: submitting the dedup jobs of {len(dedup_languages)} languages")
+        elif config["dedup"].get("launcher", True):
+            logger.info("languages: null: a launch job will submit the dedup jobs when the filter job is done")
+        else:
+            logger.info("languages: null: the dedup jobs are not submitted now. When the filter job is done, run")
+            logger.info(f"    {command} --dedup-only")
+    manifest = write_manifest(config, args.config, "dedup" if dedup_languages is not None else "filter")
     logger.info(f"manifest: {manifest}")
-    executors = build_executors(config, dedup_languages)
+    executors = build_executors(config, dedup_languages, args.config)
     add_placeholders(executors)
     for executor in executors:  # each one first submits the job it waits for; a submitted job has a job_id
         if executor.job_id is None:
             executor.run()
+    launching = any(executor.job_name.endswith("_launch") for executor in executors)
+    if not launching:  # the launch job submits the finish job itself, with the dedup jobs
+        # the finish job waits for the last job of every chain (skipped jobs, already done, have job_id -1)
+        last = [
+            executor
+            for executor in executors
+            if executor.job_name.endswith(("_mh4", "_index")) or (len(executors) == 1 and dedup_languages is None)
+        ]
+        ids = [str(executor.job_id) for executor in last if executor.job_id not in (None, -1)]
+        executors.append(build_finish_executor(config, args.config, ids))
+        executors[-1].run()
+    add_job_ids(config, {executor.job_name: str(executor.job_id) for executor in executors})
     for executor in executors:
         logger.info(f"{executor.job_name}: job {executor.job_id} ({executor.world_size} tasks)")
     logger.info(f"result: {paths['output']}/<language>/{run_name(config)}/*.parquet")
-    logger.info(f"report when the jobs are done: {command} --report")
+    logger.info(f"report (written by the finish job; or at any time): {command} --report")
 
 
 if __name__ == "__main__":

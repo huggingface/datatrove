@@ -1,6 +1,7 @@
 # Settings for scripts/nl_filter/filter_nl_multilingual.py: it reads Common Crawl WARC files, finds the language of
-# every page and runs the FineWeb-2 filters of that language (FineWeb filters for english), then removes
-# near-duplicates in each language (MinHash, as in FineWeb-2).
+# every page and runs the FineWeb-2 filters of that language (FineWeb filters for english), then removes duplicates
+# in each language (same URL, same text, near-duplicates with MinHash as in FineWeb-2) and masks PII.
+# Run 1 of the EKA pipeline: one command, all its Slurm jobs
 # Run it on the login node (it only submits the Slurm jobs):
 #   python scripts/nl_filter/filter_nl_multilingual.py --config scripts/configs/filter_nl_multilingual.yaml
 
@@ -27,15 +28,18 @@ input:
   limit: -1
 
 # where everything is written. Keep the same folder for every batch and source. Inside it you get:
-#   output/<SOURCE>/<language>/<run_name>/   final result (parquet: text, id, metadata), e.g. output/cc/hin_Deva/batch_2026-12-16/
+#   doc_extractor/<SOURCE>/<language>/<run_name>/  final result (parquet: text, id, metadata), the input of Run 2
+#                                   e.g. doc_extractor/cc/hin_Deva/batch_2026-12-16/
 #   filtered/<SOURCE>/<run_name>/<language>/ the pages that passed the filters, before dedup (parquet)
 #   removed/<SOURCE>/<run_name>/<reason>/<language>/  the pages each filter dropped (jsonl), e.g. .../gopher_qual/tel_Telu/
-#                               (.../url/ for the url filter, .../dedup/<language>/ for duplicates)
+#                               (.../url/ for the url filter; url_dedup/, exact_dedup/, near_dedup/ for duplicates)
 #   minhash/<SOURCE>/<run_name>/<language>/  dedup work files of this batch (can be deleted when the batch is done)
-#   minhash_index/<language>/       MinHash signatures of every batch so far: new batches are deduplicated against it
+#   minhash_index/, url_index/, exact_index/ (<language>/)  hashes of every batch so far: new batches are
+#                                   deduplicated against them
+#   dedup.lock                      the batch that is deduplicating now (only one at a time)
 #   logs/<SOURCE>/<run_name>/       Slurm logs and stats of every job, manifest.json (what was run, with which code,
-#                                   versions and input files), report.md (written by --report)
-#   history.jsonl                   one line per batch (written by --report)
+#                                   versions and input files), report.md (written by the finish job and --report)
+#   history.jsonl                   one line per batch
 output: /projects/data/home_backup2/sandipan/Data_Processing/output_intemediate/soket_datatrove
 
 # name of this batch of data: a new name for every new batch (e.g. the date). All its files, logs and Slurm
@@ -44,7 +48,7 @@ run_name: batch_2026-12-16
 
 # which languages to keep, as <language>_<script> codes, e.g. [hin_Deva, tel_Telu, eng_Latn].
 # null = every language that has a config (plus english). Others go to removed/not_selected/<language>/
-# (with null, the dedup jobs can only be submitted after the filter job: run the script again with --dedup-only)
+# (with null, the dedup jobs are submitted by a launch job after the filter job, see dedup.launcher)
 # Below: english and the 22 scheduled languages of India (Manipuri in both its scripts)
 languages: [eng_Latn, asm_Beng, ben_Beng, brx_Deva, doi_Deva, guj_Gujr, hin_Deva, kan_Knda, kas_Arab, gom_Deva,
   mai_Deva, mal_Mlym, mni_Beng, mni_Mtei, mar_Deva, npi_Deva, ory_Orya, pan_Guru, san_Deva, sat_Olck, snd_Arab,
@@ -70,15 +74,24 @@ pii:
   phones: true
 
 dedup:
-  # false = no dedup: the filter job writes straight to output/
+  # false = no dedup: the filter job writes straight to doc_extractor/ (and masks PII itself)
   enabled: true
-  # true = also remove pages that are near-duplicates of pages in earlier batches (minhash_index/), and add
-  # this batch to the index. Run the batches one after the other, not at the same time
+  # same URL: keep the longest page (web sources only)
+  url: true
+  # same text: keep one
+  exact: true
+  # true = also remove pages that are duplicates of pages in earlier batches (url_index/, exact_index/,
+  # minhash_index/), and add this batch to the indexes. One batch at a time: dedup.lock (--force overrides)
   incremental: true
-  # job 2 (buckets) runs 14 buckets x this many tasks. For a whole crawl use e.g. 10
+  # with languages: null, a small job submits the dedup jobs after the filter job (needs sbatch on the compute
+  # nodes). false: run the script again with --dedup-only when the filter job is done
+  launcher: true
+  # tasks of the url_2 and exact_2 jobs (each takes a range of hashes). 1 is fine up to a few hundred GB of text
+  exact_finder_tasks: 1
+  # MinHash job 2 (buckets) runs 14 buckets x this many tasks. For a whole crawl use e.g. 10
   tasks_per_bucket: 1
   bucket_cpus_per_task: 3
-  # job 3 (clusters) is one task per language that holds all its duplicate pairs in memory.
+  # MinHash job 3 (clusters) is one task per language that holds all its duplicate pairs in memory.
   # small test: 4 CPUs x 4 GB; for a whole crawl use e.g. 8 x 25
   cluster_cpus_per_task: 4
   cluster_mem_per_cpu_gb: 4

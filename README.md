@@ -610,21 +610,26 @@ From web crawl to `.bin/.idx`, for many languages, in two runs (each one command
 1. **Run 1, processing**: [filter_nl_multilingual.py](scripts/nl_filter/filter_nl_multilingual.py) with
    [filter_nl_multilingual.yaml](scripts/configs/filter_nl_multilingual.yaml) reads `<root>/raw/<SOURCE>/`:
    WARC -> URL filter -> text (Trafilatura) -> language (GlotLID) -> the
-   [FineWeb-2](https://github.com/huggingface/fineweb-2) filters of each language (English: FineWeb) -> PII ->
-   MinHash dedup per language -> `output/<SOURCE>/<language>/<run_name>/*.parquet` (`text`, `id`, `metadata`).
+   [FineWeb-2](https://github.com/huggingface/fineweb-2) filters of each language (English: FineWeb) -> dedup per
+   language: same URL (longest page kept), same text, near-duplicates (MinHash) -> PII ->
+   `doc_extractor/<SOURCE>/<language>/<run_name>/*.parquet` (`text`, `id`, `metadata`).
    `input.type: non_web` reads jsonl/parquet that already holds plain text and skips the URL filter and
    Trafilatura. Needs `".[io,processing,multilingual]"`.
 2. **Run 2, tokenization**: `python scripts/megatron_tokenize/tokenize_megatron.py --per-folder --id-key id
-   --quality-key none --input <output>/output/<SOURCE> --idxbin /data/idxbin`: every language and batch folder ->
+   --quality-key none --input <output>/doc_extractor/<SOURCE> --idxbin /data/idxbin`: every language and batch folder ->
    `/data/idxbin/<language>/<run_name>/` (Megatron datasets the training mix can weight).
 
 New data in batches: keep the same `output` and give every batch a new `run_name` (e.g. `batch_2026-12-16`). Each
 batch writes its own files, logs and Slurm jobs under `<SOURCE>/<run_name>`, so batches and sources never overwrite
 or skip each other; re-running with the same `run_name` resumes that batch. With `dedup.incremental: true`
-(default), a batch is also deduplicated against every earlier batch of every source through the MinHash index
-`minhash_index/<language>/`, and then added to it, so only new pages reach `output/`. Run batches one after the
-other (two batches deduplicated at the same time don't see each other). Re-running step 2 only tokenizes the new
-batch folders: finished ones are skipped.
+(default), a batch is also deduplicated against every earlier batch of every source through the indexes
+`url_index/`, `exact_index/` and `minhash_index/` (per language), and then added to them, so only new pages reach
+`doc_extractor/`. Batches are deduplicated one at a time: a batch takes `<output>/dedup.lock` when it is submitted
+and its finish job releases it when every job is done; another batch is refused meanwhile (`--force` overrides).
+With `languages: null` the languages are known only after the filter job, so a small launch job then submits the
+dedup jobs (needs `sbatch` on the compute nodes; otherwise set `dedup.launcher: false` and run the same command
+with `--dedup-only` after the filter job). Re-running step 2 only tokenizes the new batch folders: finished ones
+are skipped.
 
 Run 1 bookkeeping, all under `logs/<SOURCE>/<run_name>/`:
 - before anything is submitted, the script checks the config and the cluster (input files, language configs, venv,
@@ -633,9 +638,10 @@ Run 1 bookkeeping, all under `logs/<SOURCE>/<run_name>/`:
 - every submit saves a manifest (`manifest.json`, and one per submit in `manifests/`): config, git commit and
   uncommitted changes, package versions, GlotLID model, hash of the language configs, and the input files with
   their sizes (`input_files_<action>.txt`);
-- `--report` writes `report.md`: status of every job, unfinished tasks with their last error and log, pages in and
-  out of every filter step, and per language the pages kept, dropped by each reason, removed as duplicates and
-  final; it also keeps one line per batch in `<output>/history.jsonl`.
+- the finish job (after all the others, also when some failed) and `--report` write `report.md`: status of every
+  job, unfinished tasks with their last error and log, pages in and out of every filter step, and per language the
+  pages kept, dropped by each reason, removed as same URL / same text / near-duplicate, and final; it also keeps
+  one line per batch in `<output>/history.jsonl`.
 
 How the EKA pipeline drawing maps to the code:
 
@@ -645,15 +651,16 @@ How the EKA pipeline drawing maps to the code:
 | 1 Filtering | type selector (web / non-web) | done (`input.type`) |
 | 1 Filtering | Gopher repetition, Gopher quality, FineWeb quality | done, FineWeb-2 thresholds per language |
 | 1 Filtering | C4 quality | English only (as FineWeb-2) |
-| 2 Preprocessing | stage 1 URL dedup, stage 2 exact dedup | to do (exact copies are removed by MinHash) |
+| 2 Preprocessing | stage 1 URL dedup, stage 2 exact dedup | done, across batches (`dedup.url`, `dedup.exact`) |
 | 2 Preprocessing | stages 3-6 signatures, buckets, clusters, MinHash filter | done, across batches |
-| 2 Preprocessing | stage 6 PII formatter | done (emails, IPs, phones), runs before dedup |
+| 2 Preprocessing | stage 6 PII formatter | done (emails, IPs, phones), after dedup |
+| 2 Preprocessing | output `doc_extractor/<SOURCE>/` | done |
 | 2 Preprocessing | stage 7 benchmark decontamination | to do |
 | 3 Classification | quality, domain | to do |
 | 4 Tokenization | tokenizer, split shards, Megatron `.idx/.bin` | done, with verify and validate |
 | 4 Tokenization | type selector, sample and shuffle, chat template, JSONL | to do |
 | all | batches, manifest, checks, report, history | done |
-| all | one command per run, batch lock | to do |
+| all | one command per run, batch lock, finish job with the report | done |
 
 The steps can also be run on their own:
 ```bash

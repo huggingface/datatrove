@@ -5,11 +5,15 @@ anything is submitted, the run manifest, and the batch report.
 A batch is one run of the pipeline on one source: <SOURCE>/<run_name> (e.g. cc/batch_2026-12-16). Every file of a
 batch carries both names, so sources and batches never overwrite or skip each other:
     filtered/<SOURCE>/<run>/<language>/      kept pages, before dedup
-    removed/<SOURCE>/<run>/<reason>/...      dropped pages, by reason
-    minhash/<SOURCE>/<run>/<language>/       dedup work files
-    output/<SOURCE>/<language>/<run>/        final pages
+    removed/<SOURCE>/<run>/<reason>/...      dropped pages, by reason (url_dedup, exact_dedup, near_dedup: duplicates)
+    minhash/<SOURCE>/<run>/<language>/       dedup work files (url/, exact/, signatures/, buckets/, remove_ids/)
+    doc_extractor/<SOURCE>/<language>/<run>/ final pages (input of Run 2, the tokenization)
     logs/<SOURCE>/<run>/                     Slurm logs, stats, manifest.json, report.md
-    minhash_index/<language>/                signatures of every batch so far (all sources)
+        filter/  launch/  finish/  dedup/<language>/<job>/
+    minhash_index/<language>/                MinHash signatures of every batch so far (all sources)
+    url_index/<language>/                    URL hashes of every batch so far
+    exact_index/<language>/                  text hashes of every batch so far
+    dedup.lock                               the batch that is deduplicating now (one at a time)
     history.jsonl                            one line per batch (updated by --report)
 """
 
@@ -92,8 +96,11 @@ def batch_paths(config: dict) -> dict[str, str]:
         "removed": f"{out}/removed/{batch}",
         "minhash": f"{out}/minhash/{batch}",
         "logs": f"{out}/logs/{batch}",
-        "output": f"{out}/output/{source_name(config)}",  # + /<language>/<run>
+        "output": f"{out}/doc_extractor/{source_name(config)}",  # + /<language>/<run>
         "index": f"{out}/minhash_index",  # + /<language>
+        "url_index": f"{out}/url_index",  # + /<language>
+        "exact_index": f"{out}/exact_index",  # + /<language>
+        "lock": f"{out}/dedup.lock",
         "history": f"{out}/history.jsonl",
     }
 
@@ -101,6 +108,78 @@ def batch_paths(config: dict) -> dict[str, str]:
 def index_name(config: dict) -> str:
     """Name of this batch's files in the MinHash index (unique across sources)."""
     return f"{source_name(config)}-{run_name(config)}"
+
+
+# ---------------------------------------------------------------- batch lock
+
+
+def read_lock(config: dict) -> dict | None:
+    """The batch that holds the dedup lock, or None."""
+    path = batch_paths(config)["lock"]
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"source": "?", "run_name": "?", "note": f"unreadable lock file {path}"}
+
+
+def acquire_lock(config: dict, force: bool = False) -> tuple[bool, str]:
+    """Takes the dedup lock for this batch.
+
+    Batches must be deduplicated one after the other: the indexes (minhash_index/, url_index/, exact_index/) get a
+    batch's hashes only at the end of its dedup, so two batches at the same time would not see each other's pages.
+    The same batch can take the lock again (resume).
+
+    Args:
+        force: take the lock even if another batch holds it
+
+    Returns:
+        (ok, message)
+    """
+    me = {"source": source_name(config), "run_name": run_name(config)}
+    held = read_lock(config)
+    if held and {k: held.get(k) for k in me} != me and not force:
+        return False, (
+            f"batch {held.get('source')}/{held.get('run_name')} is still deduplicating (lock {batch_paths(config)['lock']},"
+            f" taken {held.get('created_at')}). Wait for it to finish (its report releases the lock), or, if it was"
+            " stopped for good, add --force"
+        )
+    path = batch_paths(config)["lock"]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(
+            {
+                **me,
+                "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+                "host": socket.gethostname(),
+                "taken_from": f"{held.get('source')}/{held.get('run_name')}" if held and force else None,
+            },
+            f,
+            indent=2,
+        )
+    return True, f"dedup lock taken: {path}"
+
+
+def release_lock(config: dict) -> bool:
+    """Releases the dedup lock if this batch holds it. Returns True if it was released."""
+    held = read_lock(config)
+    if held and held.get("source") == source_name(config) and held.get("run_name") == run_name(config):
+        os.remove(batch_paths(config)["lock"])
+        return True
+    return False
+
+
+def add_job_ids(config: dict, jobs: dict[str, str]) -> None:
+    """Records the Slurm job ids of this batch in the lock (to find them with squeue/sacct)."""
+    path = batch_paths(config)["lock"]
+    held = read_lock(config)
+    if not held or held.get("source") != source_name(config) or held.get("run_name") != run_name(config):
+        return
+    held.setdefault("jobs", {}).update(jobs)
+    with open(path, "w") as f:
+        json.dump(held, f, indent=2)
 
 
 # ---------------------------------------------------------------- checks before submitting
@@ -202,6 +281,13 @@ def preflight(config: dict) -> tuple[list[str], list[str], list[str]]:
                 errors.append(f"sbatch_args.nodelist: every node is drained or down: {bad}")
             elif bad:
                 warnings.append(f"sbatch_args.nodelist: some nodes are drained or down: {bad}")
+
+    # another batch deduplicating now? (submitting refuses it, unless --force)
+    held = read_lock(config) if config.get("dedup", {}).get("enabled") else None
+    if held and (held.get("source"), held.get("run_name")) != (source_name(config), run_name(config)):
+        warnings.append(
+            f"dedup lock held by batch {held.get('source')}/{held.get('run_name')} since {held.get('created_at')}"
+        )
 
     # resuming?
     done = _completed(os.path.join(batch_paths(config)["logs"], "filter"))
@@ -360,8 +446,11 @@ def _parquet_rows(folder: str) -> int:
     return total
 
 
+DEDUP_REASONS = ("url_dedup", "exact_dedup", "near_dedup")  # removed/<SOURCE>/<run>/<reason>/<language>/
+
+
 def language_table(config: dict, filter_steps: list[dict]) -> list[dict]:
-    """One row per language: kept by the filters, dropped by each reason, dedup and final counts."""
+    """One row per language: kept by the filters, dropped by each reason, duplicates removed and final counts."""
     paths, run = batch_paths(config), run_name(config)
     kept = {}
     for step in filter_steps:
@@ -372,36 +461,35 @@ def language_table(config: dict, filter_steps: list[dict]) -> list[dict]:
     if os.path.isdir(paths["removed"]):
         for reason in sorted(os.listdir(paths["removed"])):
             folder = os.path.join(paths["removed"], reason)
-            if reason in ("url", "dedup") or not os.path.isdir(folder):
+            if reason in ("url", *DEDUP_REASONS) or not os.path.isdir(folder):
                 continue
             for lang in os.listdir(folder):
                 dropped.setdefault(lang, {})[reason] = _jsonl_lines(os.path.join(folder, lang))
     rows = []
     for lang in sorted(set(kept) | set(dropped)):
         output = os.path.join(paths["output"], lang, run)
-        dedup = os.path.join(paths["removed"], "dedup", lang)
-        deduplicated = os.path.isdir(os.path.join(paths["logs"], lang, "minhash_4_filter", "completions"))
-        rows.append(
-            {
-                "language": lang,
-                "kept": kept.get(lang, 0),
-                "dropped": dropped.get(lang, {}),
-                # None: this language was not deduplicated (yet); 0 after dedup when nothing is left
-                "dedup_removed": _jsonl_lines(dedup) if os.path.isdir(dedup) else (0 if deduplicated else None),
-                "output": _parquet_rows(output) if os.path.isdir(output) else (0 if deduplicated else None),
-            }
-        )
+        deduplicated = os.path.isdir(os.path.join(paths["logs"], "dedup", lang, "minhash_4_filter", "completions"))
+        row = {"language": lang, "kept": kept.get(lang, 0), "dropped": dropped.get(lang, {})}
+        # None: this language was not deduplicated (yet); 0 after dedup when nothing was removed or is left
+        for reason in DEDUP_REASONS:
+            folder = os.path.join(paths["removed"], reason, lang)
+            row[reason] = _jsonl_lines(folder) if os.path.isdir(folder) else (0 if deduplicated else None)
+        row["output"] = _parquet_rows(output) if os.path.isdir(output) else (0 if deduplicated else None)
+        rows.append(row)
     return sorted(rows, key=lambda row: (-row["kept"], row["language"]))
 
 
 def _jobs(config: dict) -> dict[str, dict]:
-    """Status of the filter job and of every dedup job found in the logs."""
+    """Status of the filter job, the launch job (if any) and every dedup job found in the logs."""
     logs = batch_paths(config)["logs"]
     jobs = {"filter": job_status(os.path.join(logs, "filter"))}
-    for lang in sorted(os.listdir(logs)) if os.path.isdir(logs) else []:
-        for job in sorted(os.listdir(os.path.join(logs, lang))) if os.path.isdir(os.path.join(logs, lang)) else []:
-            if job.startswith("minhash_"):
-                jobs[f"{lang}/{job}"] = job_status(os.path.join(logs, lang, job))
+    if os.path.isdir(os.path.join(logs, "launch")):
+        jobs["launch"] = job_status(os.path.join(logs, "launch"))
+    dedup = os.path.join(logs, "dedup")
+    for lang in sorted(os.listdir(dedup)) if os.path.isdir(dedup) else []:
+        for job in sorted(os.listdir(os.path.join(dedup, lang))):
+            if os.path.isdir(os.path.join(dedup, lang, job)):
+                jobs[f"{lang}/{job}"] = job_status(os.path.join(dedup, lang, job))
     return jobs
 
 
@@ -431,7 +519,7 @@ def build_report(config: dict, command: str) -> tuple[str, dict]:
         "| job | tasks done | status |",
         "|---|---|---|",
     ]
-    groups: dict[str, list[dict]] = {}  # the filter job, then the 4 dedup jobs of each language as one row
+    groups: dict[str, list[dict]] = {}  # the filter job, then the dedup jobs of each language as one row
     for name, job in jobs.items():
         groups.setdefault(name if "/" not in name else f"dedup {name.split('/')[0]}", []).append(job)
     for name, group in groups.items():
@@ -443,7 +531,7 @@ def build_report(config: dict, command: str) -> tuple[str, dict]:
         left = sum(len(job["unfinished"]) for job in submitted)
         status = "done" if not left else f"{left} unfinished (running or failed)"
         if name.startswith("dedup "):
-            name = f"{name} ({len(submitted)}/4 jobs)"
+            name = f"{name} ({len(submitted)} jobs)"
         lines.append(f"| {name} | {done}/{tasks} | {status} |")
 
     lines += ["", "## Filter steps (pages in and out)", "", "| step | in | kept | dropped |", "|---|---|---|---|"]
@@ -457,12 +545,12 @@ def build_report(config: dict, command: str) -> tuple[str, dict]:
 
     header = ["language", "kept by filters", *[f"dropped: {r}" for r in reasons]]
     if has_dedup:
-        header += ["dedup removed", "final"]
+        header += ["same URL", "same text", "near-duplicate", "final"]
     lines += ["", "## Per language", "", "| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
     for row in rows:
         cells = [row["language"], str(row["kept"]), *[str(row["dropped"].get(r, 0)) for r in reasons]]
         if has_dedup:
-            cells += [str(row["dedup_removed"] or 0), str(row["output"] or 0)]
+            cells += [*[str(row[r] or 0) for r in DEDUP_REASONS], str(row["output"] or 0)]
         lines.append("| " + " | ".join(cells) + " |")
 
     if unfinished:
@@ -487,7 +575,8 @@ def build_report(config: dict, command: str) -> tuple[str, dict]:
         "pages_read": int(documents),
         "kept_by_filters": sum(row["kept"] for row in rows),
         "languages_kept": sum(1 for row in rows if row["kept"]),
-        "dedup_removed": sum(row["dedup_removed"] or 0 for row in rows),
+        **{f"{r}_removed": sum(row[r] or 0 for row in rows) for r in DEDUP_REASONS},
+        "dedup_removed": sum(row[r] or 0 for row in rows for r in DEDUP_REASONS),
         "final": sum(row["output"] or 0 for row in rows) if has_dedup else None,
     }
     lines += ["", "## Summary", "", "```", json.dumps(summary, indent=2), "```", ""]

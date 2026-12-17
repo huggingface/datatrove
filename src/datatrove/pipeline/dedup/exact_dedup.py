@@ -194,6 +194,7 @@ class ExactFindDedups(PipelineStep):
         save_cluster_size: save the cluster size
         config: configuration for the dedup
         lines_to_buffer: number of lines to buffer (speed up reading)
+        skip_index_name: name of an index file in index_folder to ignore (this batch's own index)
     """
 
     type = "🫂 - DEDUPS"
@@ -207,11 +208,14 @@ class ExactFindDedups(PipelineStep):
         save_cluster_size: bool = False,
         index_folder: DataFolderLike | None = None,
         lines_to_buffer: int = 5,
+        skip_index_name: str | None = None,
     ):
         super().__init__()
         self.data_folder = get_datafolder(data_folder)
         self.output_folder = get_datafolder(output_folder)
         self.index_folder = get_datafolder(index_folder) if index_folder else None
+        # the index file of this very batch (if it was already built, e.g. on a re-run): not matched against
+        self.skip_index_name = skip_index_name
 
         self.config = config
         self.lines_to_buffer = lines_to_buffer
@@ -239,7 +243,11 @@ class ExactFindDedups(PipelineStep):
                 )
                 for file_i, file in enumerate(self.data_folder.open_files(sig_files))
             ]
-            index_files = self.index_folder.list_files() if self.index_folder else None
+            index_files = (
+                self.index_folder.list_files(glob_pattern="*" + ExtensionHelperSD.index) if self.index_folder else None
+            )
+            if index_files and self.skip_index_name:
+                index_files = [f for f in index_files if f != self.skip_index_name + ExtensionHelperSD.index]
             if index_files:
                 logger.info(f"Found index file(s): {', '.join(index_files)}")
                 sig_readers.extend(
@@ -462,7 +470,8 @@ class ExactDedupBuildIndex(PipelineStep):
                 for file_i, file in enumerate(self.data_folder.open_files(sig_files))
             ]
 
-            pq = [next(sig_reader) for sig_reader in sig_readers]
+            # a task that had no documents wrote an empty signature file
+            pq = [sig for sig in (next(sig_reader, None) for sig_reader in sig_readers) if sig]
             heapq.heapify(pq)
 
             with self.output_folder.open(f"{self.index_name}{ExtensionHelperSD.index}", mode="wb") as out_f:

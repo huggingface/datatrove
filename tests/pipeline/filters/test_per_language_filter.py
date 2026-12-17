@@ -8,6 +8,14 @@ import unittest
 import yaml
 
 from datatrove.data import Document
+from datatrove.pipeline.dedup import (
+    ExactDedupBuildIndex,
+    ExactDedupFilter,
+    ExactDedupSignature,
+    MinhashDedupFilter,
+    document_text,
+    document_url,
+)
 from datatrove.pipeline.extractors import Trafilatura
 from datatrove.pipeline.filters import (
     C4QualityFilter,
@@ -21,6 +29,7 @@ from datatrove.pipeline.filters import (
 )
 from datatrove.pipeline.formatters import FTFYFormatter, PhoneFormatter, PIIFormatter, SymbolLinesFormatter
 from datatrove.pipeline.readers import JsonlReader, ParquetReader, WarcReader
+from datatrove.pipeline.run_command import RunCommand
 from datatrove.pipeline.writers import JsonlWriter, ParquetWriter
 
 from ...utils import require_nltk
@@ -133,9 +142,7 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
                 LanguageFilter,
                 PerLanguageFilter,
                 FTFYFormatter,
-                PIIFormatter,
-                PhoneFormatter,
-                SymbolLinesFormatter,
+                SymbolLinesFormatter,  # with dedup, PII is masked after it (in the minhash_4 job)
                 ParquetWriter,
             ],
         )
@@ -145,14 +152,17 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
         self.assertEqual(per_language.language_aliases["anp_Deva"], "hin_Deva")
         self.assertEqual(per_language.exclusion_writer.output_folder.path, "/out/removed/cc/b1")
         self.assertEqual(executor.pipeline[1].exclusion_writer.output_folder.path, "/out/removed/cc/b1/url")
-        self.assertEqual(executor.pipeline[-1].output_folder.path, "/out/filtered/cc/b1")  # dedup writes output/
+        self.assertEqual(executor.pipeline[-1].output_folder.path, "/out/filtered/cc/b1")  # dedup writes the output
         self.assertEqual(executor.logging_dir.path, "/out/logs/cc/b1/filter")
         self.assertEqual(executor.job_name, "nl_filter_multilingual_cc_b1")
+        # no dedup: the filter job masks PII and writes the output
+        self.config["dedup"]["enabled"] = False
+        steps = self.script.build_executor(self.config).pipeline
+        self.assertEqual([type(step) for step in steps[6:9]], [PIIFormatter, PhoneFormatter, SymbolLinesFormatter])
         self.config["pii"] = {"phones": False}
         self.assertNotIn(PhoneFormatter, [type(step) for step in self.script.build_executor(self.config).pipeline])
-        self.config["dedup"]["enabled"] = False
         writer = self.script.build_executor(self.config).pipeline[-1]
-        self.assertEqual(writer.output_folder.path, "/out/output/cc")
+        self.assertEqual(writer.output_folder.path, "/out/doc_extractor/cc")
         self.assertEqual(writer.output_filename.template, "${language}_${language_script}/b1/${rank}.parquet")
 
     def test_run_name_required(self):
@@ -176,52 +186,130 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
             self.assertNotEqual(a.logging_dir.path, b.logging_dir.path)
             self.assertNotEqual(a.job_name, b.job_name)
         self.assertEqual(second[1].pipeline[0].data_folder.path, "/out/filtered/cc/b2/hin_Deva")
-        self.assertEqual(second[4].pipeline[-1].output_folder.path, "/out/output/cc/hin_Deva/b2")
+        self.assertEqual(second[8].pipeline[-1].output_folder.path, "/out/doc_extractor/cc/hin_Deva/b2")
 
     def test_dedup_jobs(self):
         self.config["languages"] = ["hin_Deva", "eng_Latn"]
         executors = self.script.build_executors(self.config)
-        names = [ex.job_name for ex in executors]
+        jobs = ("url1", "url2", "exact1", "exact2", "mh1", "mh2", "mh3", "mh4", "index")
         self.assertEqual(
-            names,
+            [ex.job_name for ex in executors],
             ["nl_filter_multilingual_cc_b1"]
-            + [
-                f"nl_filter_multilingual_cc_b1_{lang}_mh{i}" for lang in ("hin_Deva", "eng_Latn") for i in (1, 2, 3, 4)
-            ],
+            + [f"nl_filter_multilingual_cc_b1_{lang}_{job}" for lang in ("hin_Deva", "eng_Latn") for job in jobs],
         )
-        for start in (1, 5):  # each language: mh1 waits for the filter job, then each job for the one before it
-            chain = [executors[0]] + executors[start : start + 4]
+        for start in (1, 10):  # each language: url1 waits for the filter job, then each job for the one before it
+            chain = [executors[0]] + executors[start : start + 8]
             for before, after in zip(chain, chain[1:]):
                 self.assertIs(after.depends, before)
-        hindi = executors[1:5]
-        self.assertEqual(hindi[0].pipeline[0].data_folder.path, "/out/filtered/cc/b1/hin_Deva")
-        self.assertEqual(hindi[0].pipeline[1].language, "hin_Deva")
-        self.assertEqual(hindi[1].world_size, 14 * self.config["dedup"]["tasks_per_bucket"])
-        self.assertEqual(hindi[2].world_size, 1)
-        self.assertEqual(hindi[3].pipeline[-1].output_folder.path, "/out/output/cc/hin_Deva/b1")
-        self.assertEqual(hindi[3].pipeline[1].exclusion_writer.output_folder.path, "/out/removed/cc/b1/dedup/hin_Deva")
-        # incremental: the buckets job matches against all earlier batches and adds this one to the index
-        buckets = hindi[1].pipeline[0]
+            self.assertIs(executors[start + 8].depends, executors[start + 3])  # index: after the exact find job
+        hindi = dict(zip(jobs, executors[1:10]))
+        dedup = "/out/minhash/cc/b1/hin_Deva"
+        # every job that reads the pages reads the same folder with the same tasks
+        for job in ("url1", "exact1", "mh1", "mh4"):
+            self.assertEqual(hindi[job].pipeline[0].data_folder.path, "/out/filtered/cc/b1/hin_Deva")
+            self.assertEqual(hindi[job].world_size, self.config["slurm"]["tasks"])
+        # same URL, then same text, then near-duplicates; dropped pages written once per reason
+        self.assertEqual([type(s) for s in hindi["url1"].pipeline], [ParquetReader, ExactDedupSignature])
+        self.assertEqual(hindi["url1"].pipeline[1].config.content_getter, document_url)
+        self.assertEqual(
+            [type(s) for s in hindi["exact1"].pipeline], [ParquetReader, ExactDedupFilter, ExactDedupSignature]
+        )
+        self.assertEqual(hindi["exact1"].pipeline[2].config.content_getter, document_text)
+        excluded = [
+            (job, step.exclusion_writer.output_folder.path)
+            for job in jobs
+            for step in hindi[job].pipeline
+            if getattr(step, "exclusion_writer", None)
+        ]
+        self.assertEqual(
+            excluded,
+            [
+                ("exact1", "/out/removed/cc/b1/url_dedup/hin_Deva"),
+                ("mh1", "/out/removed/cc/b1/exact_dedup/hin_Deva"),
+                ("mh4", "/out/removed/cc/b1/near_dedup/hin_Deva"),
+            ],
+        )
+        self.assertEqual(
+            [type(s) for s in hindi["mh4"].pipeline],
+            [
+                ParquetReader,
+                ExactDedupFilter,
+                ExactDedupFilter,
+                MinhashDedupFilter,
+                PIIFormatter,
+                PhoneFormatter,
+                ParquetWriter,
+            ],
+        )
+        self.assertEqual(hindi["mh1"].pipeline[3].language, "hin_Deva")
+        self.assertEqual(hindi["mh2"].world_size, 14 * self.config["dedup"]["tasks_per_bucket"])
+        self.assertEqual(hindi["mh3"].world_size, 1)
+        self.assertEqual(hindi["mh4"].pipeline[-1].output_folder.path, "/out/doc_extractor/cc/hin_Deva/b1")
+        self.assertEqual(hindi["mh4"].logging_dir.path, "/out/logs/cc/b1/dedup/hin_Deva/minhash_4_filter")
+        # incremental: every step matches against all earlier batches; the index job adds this one
+        buckets = hindi["mh2"].pipeline[0]
         self.assertEqual(buckets.index_folder.path, "/out/minhash_index/hin_Deva")
         self.assertEqual((buckets.create_index_name, buckets.only_dedup_in_index), ("cc-b1", False))
+        for job, kind in (("url2", "url"), ("exact2", "exact")):
+            find = hindi[job].pipeline[0]
+            self.assertEqual(find.index_folder.path, f"/out/{kind}_index/hin_Deva")
+            self.assertEqual((find.skip_index_name, find.config.only_dedup_in_index), ("cc-b1", False))
+            self.assertEqual(find.data_folder.path, f"{dedup}/{kind}/signatures")
+        index = hindi["index"]
+        self.assertEqual([type(s) for s in index.pipeline], [ExactDedupBuildIndex, ExactDedupBuildIndex])
+        self.assertEqual(
+            [(s.output_folder.path, s.index_name) for s in index.pipeline],
+            [("/out/url_index/hin_Deva", "cc-b1"), ("/out/exact_index/hin_Deva", "cc-b1")],
+        )
+        self.assertEqual(index.world_size, 1)
         self.config["dedup"]["incremental"] = False
-        self.assertIsNone(self.script.build_executors(self.config)[2].pipeline[0].index_folder)
+        hindi = self.script.build_executors(self.config)[1:9]  # no index job
+        self.assertEqual(len(self.script.build_executors(self.config)), 1 + 2 * 8)
+        self.assertIsNone(hindi[1].pipeline[0].index_folder)
+        self.assertIsNone(hindi[5].pipeline[0].index_folder)
         # --dedup-only: only the dedup jobs of the given languages, no dependency on a filter job
         only = self.script.build_executors(self.config, dedup_languages=["tel_Telu"])
-        self.assertEqual(
-            [ex.job_name for ex in only], [f"nl_filter_multilingual_cc_b1_tel_Telu_mh{i}" for i in (1, 2, 3, 4)]
-        )
+        self.assertEqual(only[0].job_name, "nl_filter_multilingual_cc_b1_tel_Telu_url1")
         self.assertIsNone(only[0].depends)
+
+    def test_dedup_options(self):
+        self.config["languages"] = ["hin_Deva"]
+        names = lambda: [ex.job_name.rsplit("_", 1)[1] for ex in self.script.build_executors(self.config)[1:]]  # noqa: E731
+        self.config["dedup"]["url"] = False
+        self.assertEqual(names(), ["exact1", "exact2", "mh1", "mh2", "mh3", "mh4", "index"])
+        self.config["dedup"].update(url=True, exact=False)
+        self.assertEqual(names(), ["url1", "url2", "mh1", "mh2", "mh3", "mh4", "index"])
+        self.config["dedup"].update(exact=True)
+        self.config["input"].update(type="non_web", format="jsonl", glob=None)  # no URL: no URL dedup
+        self.assertEqual(names(), ["exact1", "exact2", "mh1", "mh2", "mh3", "mh4", "index"])
+        self.config["dedup"]["exact_finder_tasks"] = 4
+        executors = self.script.build_executors(self.config)
+        self.assertEqual(executors[2].world_size, 4)
+        self.assertEqual(executors[1].pipeline[-1].finder_workers, 4)
+
+    def test_launch_and_finish_jobs(self):
+        self.config["languages"] = None  # unknown until the filter job is done: a launch job submits the dedup
+        executors = self.script.build_executors(self.config, config_path="/cfg/run.yaml")
+        self.assertEqual([ex.job_name for ex in executors][1], "nl_filter_multilingual_cc_b1_launch")
+        launch = executors[1]
+        self.assertIs(launch.depends, executors[0])
+        self.assertIsInstance(launch.pipeline[0], RunCommand)
+        self.assertEqual(launch.pipeline[0].command[-3:], ["--config", "/cfg/run.yaml", "--dedup-only"])
+        self.assertEqual(
+            launch.pipeline[0].command[0], os.path.join(os.path.dirname(self.config["slurm"]["venv_path"]), "python")
+        )
+        self.config["dedup"]["launcher"] = False
+        self.assertEqual(len(self.script.build_executors(self.config, config_path="/cfg/run.yaml")), 1)
+        finish = self.script.build_finish_executor(self.config, "/cfg/run.yaml", ["11", "12"])
+        self.assertEqual(finish.dependency, "afterany:11:12")
+        self.assertEqual(finish.pipeline[0].command[-1], "--finish")
+        self.assertEqual(finish.logging_dir.path, "/out/logs/cc/b1/finish")
 
     def test_sbatch_args(self):
         self.config["languages"] = ["hin_Deva"]
         self.config["slurm"]["sbatch_args"] = {"nodelist": "node[1-2]"}
         for executor in self.script.build_executors(self.config):
             self.assertEqual(executor._sbatch_args, {"nodelist": "node[1-2]"})
-
-    def test_all_languages_submits_no_dedup_jobs(self):
-        self.config["languages"] = None  # unknown until the filter job is done: --dedup-only later
-        self.assertEqual(len(self.script.build_executors(self.config)), 1)
 
     def test_sources_do_not_clash(self):
         """two sources with the same run_name: different files, logs, jobs and index names"""
@@ -232,8 +320,10 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
         for a, b in zip(first, second):
             self.assertNotEqual(a.logging_dir.path, b.logging_dir.path)
             self.assertNotEqual(a.job_name, b.job_name)
-        self.assertEqual(second[2].pipeline[0].create_index_name, "news-b1")
-        self.assertEqual(second[2].pipeline[0].index_folder.path, "/out/minhash_index/hin_Deva")  # shared index
+        self.assertEqual(second[6].pipeline[0].create_index_name, "news-b1")
+        self.assertEqual(second[6].pipeline[0].index_folder.path, "/out/minhash_index/hin_Deva")  # shared index
+        self.assertEqual(second[4].pipeline[0].index_folder.path, "/out/exact_index/hin_Deva")
+        self.assertEqual(second[9].pipeline[0].index_name, "news-b1")
 
     def test_input_folder_and_source_metadata(self):
         del self.config["input"]["path"]

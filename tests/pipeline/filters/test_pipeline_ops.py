@@ -114,11 +114,31 @@ class TestManifest(OpsTestCase):
             self.assertEqual(len(f.readlines()), 2)
 
 
+class TestLock(OpsTestCase):
+    def test_one_batch_at_a_time(self):
+        ok, _ = self.ops.acquire_lock(self.config)
+        self.assertTrue(ok)
+        self.assertTrue(self.ops.acquire_lock(self.config)[0])  # the same batch again (resume)
+        self.ops.add_job_ids(self.config, {"filter": "11"})
+        other = {**self.config, "run_name": "b2"}
+        ok, message = self.ops.acquire_lock(other)
+        self.assertFalse(ok)
+        self.assertIn("cc/b1 is still deduplicating", message)
+        errors, warnings, _ = self.ops.preflight(other)
+        self.assertTrue(any("dedup lock held by batch cc/b1" in w for w in warnings))
+        self.assertFalse(self.ops.release_lock(other))  # not its lock
+        self.assertTrue(self.ops.acquire_lock(other, force=True)[0])
+        lock = self.ops.read_lock(self.config)
+        self.assertEqual((lock["run_name"], lock["taken_from"]), ("b2", "cc/b1"))
+        self.assertTrue(self.ops.release_lock(other))
+        self.assertIsNone(self.ops.read_lock(self.config))
+
+
 class TestReport(OpsTestCase):
     def make_batch(self):
         """the files of a batch: a filter job of 2 tasks (one failed), dedup of hin_Deva, dropped pages"""
         logs, out = f"{self.tmp}/out/logs/cc/b1", f"{self.tmp}/out"
-        for job, tasks, done in (("filter", 2, [0]), ("hin_Deva/minhash_4_filter", 2, [0, 1])):
+        for job, tasks, done in (("filter", 2, [0]), ("dedup/hin_Deva/minhash_4_filter", 2, [0, 1])):
             os.makedirs(f"{logs}/{job}/completions")
             os.makedirs(f"{logs}/{job}/logs")
             os.makedirs(f"{logs}/{job}/stats")
@@ -141,30 +161,36 @@ class TestReport(OpsTestCase):
             os.makedirs(f"{out}/removed/cc/b1/{reason}/{lang}")
             with open(f"{out}/removed/cc/b1/{reason}/{lang}/00000.jsonl", "w") as f:
                 f.write("{}\n" * n)
-        os.makedirs(f"{out}/removed/cc/b1/dedup/hin_Deva")
-        with open(f"{out}/removed/cc/b1/dedup/hin_Deva/00000.jsonl", "w") as f:
-            f.write("{}\n")
-        os.makedirs(f"{out}/output/cc/hin_Deva/b1")
-        pq.write_table(pa.table({"text": ["a", "b"]}), f"{out}/output/cc/hin_Deva/b1/00000.parquet")
+        for reason, n in (("url_dedup", 2), ("near_dedup", 1)):  # no exact duplicates
+            os.makedirs(f"{out}/removed/cc/b1/{reason}/hin_Deva")
+            with open(f"{out}/removed/cc/b1/{reason}/hin_Deva/00000.jsonl", "w") as f:
+                f.write("{}\n" * n)
+        os.makedirs(f"{out}/doc_extractor/cc/hin_Deva/b1")
+        pq.write_table(pa.table({"text": ["a", "b"]}), f"{out}/doc_extractor/cc/hin_Deva/b1/00000.parquet")
 
     def test_report(self):
         self.make_batch()
         report, summary = self.ops.build_report(self.config, "python run.py --config x.yaml")
         self.assertIn("| filter | 1/2 | 1 unfinished (running or failed) |", report)
-        self.assertIn("| dedup hin_Deva (1/4 jobs) | 2/2 | done |", report)
+        self.assertIn("| dedup hin_Deva (1 jobs) | 2/2 | done |", report)
+        self.assertIn("| language | kept by filters | dropped: gopher_qual | dropped: gopher_rep | same URL |", report)
         self.assertIn("ERROR boom: out of memory", report)
         self.assertIn("python run.py --config x.yaml", report)  # retry command
-        self.assertIn("| hin_Deva | 3 | 2 | 0 | 1 | 2 |", report)
-        self.assertIn("| tam_Taml | 0 | 0 | 3 | 0 | 0 |", report)
+        self.assertIn("| hin_Deva | 3 | 2 | 0 | 2 | 0 | 1 | 2 |", report)
+        self.assertIn("| tam_Taml | 0 | 0 | 3 | 0 | 0 | 0 | 0 |", report)
         self.assertEqual(summary["status"], "incomplete")
         self.assertEqual((summary["pages_read"], summary["kept_by_filters"], summary["final"]), (10, 3, 2))
+        self.assertEqual(
+            [summary[k] for k in ("url_dedup_removed", "exact_dedup_removed", "near_dedup_removed", "dedup_removed")],
+            [2, 0, 1, 3],
+        )
 
     def test_nothing_left_after_dedup_is_zero(self):
         """a batch whose pages were all duplicates: final 0, not unknown"""
         self.make_batch()
-        shutil.rmtree(f"{self.tmp}/out/output/cc/hin_Deva/b1")
+        shutil.rmtree(f"{self.tmp}/out/doc_extractor/cc/hin_Deva/b1")
         report, summary = self.ops.build_report(self.config, "cmd")
-        self.assertIn("| hin_Deva | 3 | 2 | 0 | 1 | 0 |", report)
+        self.assertIn("| hin_Deva | 3 | 2 | 0 | 2 | 0 | 1 | 0 |", report)
         self.assertEqual(summary["final"], 0)
 
     def test_history_keeps_one_line_per_batch(self):
