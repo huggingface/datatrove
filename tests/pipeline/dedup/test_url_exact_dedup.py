@@ -133,6 +133,12 @@ class TestRunCommand(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 list(RunCommand([sys.executable, "-c", code], clean_slurm_env=False).run())
 
+    def test_keeps_slurm_conf(self):
+        """configless Slurm: sbatch on a compute node needs SLURM_CONF (the node's cached config)"""
+        code = "import os, sys; sys.exit(int(os.environ.get('SLURM_CONF') != '/run/slurm/conf/slurm.conf'))"
+        with mock.patch.dict(os.environ, {"SLURM_CONF": "/run/slurm/conf/slurm.conf", "SLURM_ARRAY_TASK_ID": "0"}):
+            list(RunCommand([sys.executable, "-c", code]).run())
+
     def test_passes_documents_through(self):
         docs = [page(1, "a")]
         self.assertEqual(list(RunCommand([sys.executable, "-c", "0"]).run(iter(docs))), docs)
