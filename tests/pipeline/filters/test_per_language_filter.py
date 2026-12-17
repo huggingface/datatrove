@@ -294,7 +294,7 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
         launch = executors[1]
         self.assertIs(launch.depends, executors[0])
         self.assertIsInstance(launch.pipeline[0], RunCommand)
-        self.assertEqual(launch.pipeline[0].command[-3:], ["--config", "/cfg/run.yaml", "--dedup-only"])
+        self.assertEqual(launch.pipeline[0].command[-4:], ["--config", "/cfg/run.yaml", "--dedup-only", "--launched"])
         self.assertEqual(
             launch.pipeline[0].command[0], os.path.join(os.path.dirname(self.config["slurm"]["venv_path"]), "python")
         )

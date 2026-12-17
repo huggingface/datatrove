@@ -206,8 +206,12 @@ def glotlid_path() -> str:
     return os.path.join(cached_assets_path("datatrove", "lid", "glotlid"), GLOTLID_FILE)
 
 
-def preflight(config: dict) -> tuple[list[str], list[str], list[str]]:
+def preflight(config: dict, check_slurm: bool = True) -> tuple[list[str], list[str], list[str]]:
     """Checks the config and the cluster before any job is submitted.
+
+    Args:
+        check_slurm: check the partition and nodes with sinfo. False in the launch job: they were checked when the
+            batch was submitted, and sinfo may not work on a compute node
 
     Returns:
         (errors, warnings, notes): submitting is refused if there is any error
@@ -265,8 +269,10 @@ def preflight(config: dict) -> tuple[list[str], list[str], list[str]]:
     # Slurm partition and nodes
     slurm = config["slurm"]
     partition, nodelist = slurm.get("partition"), (slurm.get("sbatch_args") or {}).get("nodelist")
-    states = _sinfo(["-p", partition, "-o", "%n %t"]) if partition else None
-    if states is None:
+    states = _sinfo(["-p", partition, "-o", "%n %t"]) if partition and check_slurm else None
+    if not check_slurm:
+        notes.append("partition and nodes: not checked again (checked when the batch was submitted)")
+    elif states is None:
         warnings.append("sinfo not available here: partition and nodes are not checked")
     elif not states.strip():
         errors.append(f"slurm.partition {partition!r}: not found (sinfo shows no nodes)")
@@ -490,6 +496,11 @@ def _jobs(config: dict) -> dict[str, dict]:
         for job in sorted(os.listdir(os.path.join(dedup, lang))):
             if os.path.isdir(os.path.join(dedup, lang, job)):
                 jobs[f"{lang}/{job}"] = job_status(os.path.join(dedup, lang, job))
+    # a launch job that failed, after which the dedup jobs were submitted another way (--dedup-only, or re-running
+    # the command once the filter job is done): it no longer matters
+    launch = jobs.get("launch")
+    if launch and launch.get("unfinished") and len(jobs) > 2:
+        del jobs["launch"]
     return jobs
 
 

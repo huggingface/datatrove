@@ -77,6 +77,14 @@ class TestPreflight(OpsTestCase):
         _, warnings, _ = self.ops.preflight(self.config)
         self.assertTrue(any("only 2 input files" in w for w in warnings))
 
+    def test_launch_job_does_not_check_slurm(self):
+        """sinfo may show nothing on a compute node: the launch job does not check the partition again"""
+        with mock.patch.object(self.ops, "_sinfo", return_value="") as sinfo:
+            errors, warnings, notes = self.ops.preflight(self.config, check_slurm=False)
+        self.assertEqual(errors, [])
+        sinfo.assert_not_called()
+        self.assertTrue(any("not checked again" in note for note in notes))
+
     def test_partition_and_nodes(self):
         self.config["slurm"]["sbatch_args"] = {"nodelist": "node1"}
         answers = {
@@ -184,6 +192,18 @@ class TestReport(OpsTestCase):
             [summary[k] for k in ("url_dedup_removed", "exact_dedup_removed", "near_dedup_removed", "dedup_removed")],
             [2, 0, 1, 3],
         )
+
+    def test_failed_launch_job_replaced_by_direct_submit(self):
+        self.make_batch()
+        launch = f"{self.tmp}/out/logs/cc/b1/launch"
+        os.makedirs(f"{launch}/completions")
+        with open(f"{launch}/executor.json", "w") as f:
+            json.dump({"tasks": 1}, f)
+        report, _ = self.ops.build_report(self.config, "cmd")
+        self.assertNotIn("| launch |", report)  # the dedup jobs exist: the failed launch job no longer counts
+        shutil.rmtree(f"{self.tmp}/out/logs/cc/b1/dedup")
+        report, _ = self.ops.build_report(self.config, "cmd")
+        self.assertIn("| launch | 0/1 | 1 unfinished (running or failed) |", report)
 
     def test_nothing_left_after_dedup_is_zero(self):
         """a batch whose pages were all duplicates: final 0, not unknown"""

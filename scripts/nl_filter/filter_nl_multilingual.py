@@ -404,7 +404,14 @@ def build_launch_executor(config: dict, config_path: str, filter_job: SlurmPipel
     """With languages: null: a one-task job that runs after the filter job and submits the dedup jobs of every
     language it found (this script with --dedup-only). Needs sbatch on the compute nodes."""
     paths, slurm = batch_paths(config), config["slurm"]
-    command = [job_python(config), os.path.abspath(__file__), "--config", os.path.abspath(config_path), "--dedup-only"]
+    command = [
+        job_python(config),
+        os.path.abspath(__file__),
+        "--config",
+        os.path.abspath(config_path),
+        "--dedup-only",
+        "--launched",  # run by the launch job: no sinfo check on the compute node
+    ]
     return SlurmPipelineExecutor(
         job_name=f"{slurm['job_name']}_{source_name(config)}_{run_name(config)}_launch",
         pipeline=[RunCommand(command, timeout=3600)],
@@ -483,9 +490,9 @@ def load_config(path: str) -> dict:
     return config
 
 
-def check(config: dict) -> bool:
+def check(config: dict, check_slurm: bool = True) -> bool:
     """Runs the checks before submitting and logs what they found. Returns False if there is an error."""
-    errors, warnings, notes = preflight(config)
+    errors, warnings, notes = preflight(config, check_slurm=check_slurm)
     for note in notes:
         logger.info(note)
     for warning in warnings:
@@ -538,6 +545,7 @@ def main() -> None:
     action.add_argument("--report", action="store_true", help="write the batch report, submit nothing")
     action.add_argument("--finish", action="store_true", help=argparse.SUPPRESS)  # run by the finish job
     parser.add_argument("--force", action="store_true", help="take the dedup lock even if another batch holds it")
+    parser.add_argument("--launched", action="store_true", help=argparse.SUPPRESS)  # set by the launch job
     args = parser.parse_args()
     config = load_config(args.config)
     try:
@@ -554,7 +562,7 @@ def main() -> None:
     if args.finish:
         finish(config, command)
         return
-    if not check(config):
+    if not check(config, check_slurm=not args.launched):
         raise SystemExit("not submitted: fix the errors above")
     if args.check:
         return
