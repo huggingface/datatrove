@@ -20,7 +20,7 @@ from datatrove.pipeline.filters import (
     URLFilter,
 )
 from datatrove.pipeline.formatters import FTFYFormatter, PhoneFormatter, PIIFormatter, SymbolLinesFormatter
-from datatrove.pipeline.readers import WarcReader
+from datatrove.pipeline.readers import JsonlReader, ParquetReader, WarcReader
 from datatrove.pipeline.writers import JsonlWriter, ParquetWriter
 
 from ...utils import require_nltk
@@ -119,6 +119,7 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
             self.config = yaml.safe_load(f)
         self.config["output"] = "/out"
         self.config["run_name"] = "b1"
+        self.config["input"]["source"] = "cc"
         self.config["language_configs"] = os.path.abspath(CONFIGS)
 
     def test_pipeline(self):
@@ -142,21 +143,26 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
         self.assertEqual((lid.backend, lid.label_only), ("glotlid", True))
         self.assertEqual(per_language.config_folder, os.path.abspath(CONFIGS))
         self.assertEqual(per_language.language_aliases["anp_Deva"], "hin_Deva")
-        self.assertEqual(per_language.exclusion_writer.output_folder.path, "/out/removed/b1")
-        self.assertEqual(executor.pipeline[1].exclusion_writer.output_folder.path, "/out/removed/b1/url")
-        self.assertEqual(executor.pipeline[-1].output_folder.path, "/out/filtered/b1")  # dedup writes output/
-        self.assertEqual(executor.logging_dir.path, "/out/logs/b1/filter")
-        self.assertEqual(executor.job_name, "nl_filter_multilingual_b1")
+        self.assertEqual(per_language.exclusion_writer.output_folder.path, "/out/removed/cc/b1")
+        self.assertEqual(executor.pipeline[1].exclusion_writer.output_folder.path, "/out/removed/cc/b1/url")
+        self.assertEqual(executor.pipeline[-1].output_folder.path, "/out/filtered/cc/b1")  # dedup writes output/
+        self.assertEqual(executor.logging_dir.path, "/out/logs/cc/b1/filter")
+        self.assertEqual(executor.job_name, "nl_filter_multilingual_cc_b1")
         self.config["pii"] = {"phones": False}
         self.assertNotIn(PhoneFormatter, [type(step) for step in self.script.build_executor(self.config).pipeline])
         self.config["dedup"]["enabled"] = False
         writer = self.script.build_executor(self.config).pipeline[-1]
-        self.assertEqual(writer.output_folder.path, "/out/output")
+        self.assertEqual(writer.output_folder.path, "/out/output/cc")
         self.assertEqual(writer.output_filename.template, "${language}_${language_script}/b1/${rank}.parquet")
 
     def test_run_name_required(self):
         for bad in (None, "", "a/b", "a b", "${rank}"):
             self.config["run_name"] = bad
+            with self.assertRaises(ValueError):
+                self.script.build_executor(self.config)
+        self.config["run_name"] = "b1"
+        for bad in (None, "", "a/b", ".hidden"):
+            self.config["input"]["source"] = bad
             with self.assertRaises(ValueError):
                 self.script.build_executor(self.config)
 
@@ -169,8 +175,8 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
         for a, b in zip(first, second):
             self.assertNotEqual(a.logging_dir.path, b.logging_dir.path)
             self.assertNotEqual(a.job_name, b.job_name)
-        self.assertEqual(second[1].pipeline[0].data_folder.path, "/out/filtered/b2/hin_Deva")
-        self.assertEqual(second[4].pipeline[-1].output_folder.path, "/out/output/hin_Deva/b2")
+        self.assertEqual(second[1].pipeline[0].data_folder.path, "/out/filtered/cc/b2/hin_Deva")
+        self.assertEqual(second[4].pipeline[-1].output_folder.path, "/out/output/cc/hin_Deva/b2")
 
     def test_dedup_jobs(self):
         self.config["languages"] = ["hin_Deva", "eng_Latn"]
@@ -178,30 +184,32 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
         names = [ex.job_name for ex in executors]
         self.assertEqual(
             names,
-            ["nl_filter_multilingual_b1"]
-            + [f"nl_filter_multilingual_b1_{lang}_mh{i}" for lang in ("hin_Deva", "eng_Latn") for i in (1, 2, 3, 4)],
+            ["nl_filter_multilingual_cc_b1"]
+            + [
+                f"nl_filter_multilingual_cc_b1_{lang}_mh{i}" for lang in ("hin_Deva", "eng_Latn") for i in (1, 2, 3, 4)
+            ],
         )
         for start in (1, 5):  # each language: mh1 waits for the filter job, then each job for the one before it
             chain = [executors[0]] + executors[start : start + 4]
             for before, after in zip(chain, chain[1:]):
                 self.assertIs(after.depends, before)
         hindi = executors[1:5]
-        self.assertEqual(hindi[0].pipeline[0].data_folder.path, "/out/filtered/b1/hin_Deva")
+        self.assertEqual(hindi[0].pipeline[0].data_folder.path, "/out/filtered/cc/b1/hin_Deva")
         self.assertEqual(hindi[0].pipeline[1].language, "hin_Deva")
         self.assertEqual(hindi[1].world_size, 14 * self.config["dedup"]["tasks_per_bucket"])
         self.assertEqual(hindi[2].world_size, 1)
-        self.assertEqual(hindi[3].pipeline[-1].output_folder.path, "/out/output/hin_Deva/b1")
-        self.assertEqual(hindi[3].pipeline[1].exclusion_writer.output_folder.path, "/out/removed/b1/dedup/hin_Deva")
+        self.assertEqual(hindi[3].pipeline[-1].output_folder.path, "/out/output/cc/hin_Deva/b1")
+        self.assertEqual(hindi[3].pipeline[1].exclusion_writer.output_folder.path, "/out/removed/cc/b1/dedup/hin_Deva")
         # incremental: the buckets job matches against all earlier batches and adds this one to the index
         buckets = hindi[1].pipeline[0]
         self.assertEqual(buckets.index_folder.path, "/out/minhash_index/hin_Deva")
-        self.assertEqual((buckets.create_index_name, buckets.only_dedup_in_index), ("b1", False))
+        self.assertEqual((buckets.create_index_name, buckets.only_dedup_in_index), ("cc-b1", False))
         self.config["dedup"]["incremental"] = False
         self.assertIsNone(self.script.build_executors(self.config)[2].pipeline[0].index_folder)
         # --dedup-only: only the dedup jobs of the given languages, no dependency on a filter job
         only = self.script.build_executors(self.config, dedup_languages=["tel_Telu"])
         self.assertEqual(
-            [ex.job_name for ex in only], [f"nl_filter_multilingual_b1_tel_Telu_mh{i}" for i in (1, 2, 3, 4)]
+            [ex.job_name for ex in only], [f"nl_filter_multilingual_cc_b1_tel_Telu_mh{i}" for i in (1, 2, 3, 4)]
         )
         self.assertIsNone(only[0].depends)
 
@@ -215,6 +223,41 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
         self.config["languages"] = None  # unknown until the filter job is done: --dedup-only later
         self.assertEqual(len(self.script.build_executors(self.config)), 1)
 
+    def test_sources_do_not_clash(self):
+        """two sources with the same run_name: different files, logs, jobs and index names"""
+        self.config["languages"] = ["hin_Deva"]
+        first = self.script.build_executors(self.config)
+        self.config["input"]["source"] = "news"
+        second = self.script.build_executors(self.config)
+        for a, b in zip(first, second):
+            self.assertNotEqual(a.logging_dir.path, b.logging_dir.path)
+            self.assertNotEqual(a.job_name, b.job_name)
+        self.assertEqual(second[2].pipeline[0].create_index_name, "news-b1")
+        self.assertEqual(second[2].pipeline[0].index_folder.path, "/out/minhash_index/hin_Deva")  # shared index
+
+    def test_input_folder_and_source_metadata(self):
+        del self.config["input"]["path"]
+        self.config["input"]["root"] = "/data/eka"
+        reader = self.script.build_executor(self.config).pipeline[0]
+        self.assertEqual(reader.data_folder.path, "/data/eka/raw/cc")
+        self.assertEqual(reader.default_metadata, {"source": "cc"})
+        self.config["input"]["path"] = "/elsewhere"  # path wins over root/raw/source
+        self.assertEqual(self.script.build_executor(self.config).pipeline[0].data_folder.path, "/elsewhere")
+
+    def test_type_selector(self):
+        """non_web: plain text files skip the URL filter and Trafilatura; the rest of the pipeline is the same"""
+        self.config["input"].update(type="non_web", format="parquet", glob=None, text_key="content")
+        steps = self.script.build_executor(self.config).pipeline
+        self.assertEqual([type(step) for step in steps[:3]], [ParquetReader, LanguageFilter, PerLanguageFilter])
+        self.assertEqual((steps[0].glob_pattern, steps[0].text_key), ("**/*.parquet", "content"))
+        self.config["input"]["format"] = "jsonl"
+        self.assertIsInstance(self.script.build_executor(self.config).pipeline[0], JsonlReader)
+        for key, bad in (("type", "pdf"), ("format", "csv")):
+            self.config["input"][key] = bad
+            with self.assertRaises(ValueError):
+                self.script.build_executor(self.config)
+            self.config["input"].update(type="non_web", format="jsonl")
+
     def test_placeholders(self):
         import pyarrow.parquet as pq
 
@@ -223,7 +266,7 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
         self.config.update(output=tmp, languages=["tam_Taml"])
         executors = self.script.build_executors(self.config)
         self.script.add_placeholders(executors)
-        self.assertEqual(pq.read_table(f"{tmp}/filtered/b1/tam_Taml/placeholder.parquet").num_rows, 0)
+        self.assertEqual(pq.read_table(f"{tmp}/filtered/cc/b1/tam_Taml/placeholder.parquet").num_rows, 0)
 
 
 if __name__ == "__main__":

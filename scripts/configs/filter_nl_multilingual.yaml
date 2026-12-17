@@ -5,23 +5,37 @@
 #   python scripts/nl_filter/filter_nl_multilingual.py --config scripts/configs/filter_nl_multilingual.yaml
 
 input:
-  # folder with the WARC files (a local folder or s3://...)
+  # ROOT of the data: the files of a source are read from <root>/raw/<source>/
+  root: /projects/data/home_backup2/sandipan/Data_Processing/input
+  # name of the data source (letters, digits, '.', '_', '-'), e.g. cc. It is in every folder of the batch and in
+  # metadata["source"] of every page
+  source: indic22
+  # web: WARC files, the html goes through the URL filter and Trafilatura (html -> text)
+  # non_web: jsonl or parquet files that already hold plain text (books, wikipedia, ...): no URL filter, no Trafilatura
+  type: web
+  # which files to read inside <root>/raw/<source>/. Default: **/*.warc* (web), **/*.jsonl* or **/*.parquet (non_web)
+  glob: "**/*.warc.gz"
+  # non_web only: file format (jsonl | parquet) and the names of the text and id fields
+  # format: jsonl
+  # text_key: text
+  # id_key: id
+  # read another folder instead of <root>/raw/<source>/ (optional). Here: the indic22 test WARCs, which are not
+  # in a raw/ folder
   path: /projects/data/home_backup2/sandipan/Data_Processing/input/indic22
-  # which files inside that folder to read: Common Crawl keeps them in <segment>/warc/
-  glob: "*/warc/*"
   # how many pages each task reads at most. -1 = read everything.
   # use a small number (e.g. 2000) for a quick test run
   limit: -1
 
-# where everything is written. Keep the same folder for every batch. Inside it you get:
-#   output/<language>/<run_name>/   final result (parquet: text, id, metadata), e.g. output/hin_Deva/batch_2026-12-16/
-#   filtered/<run_name>/<language>/ the pages that passed the filters, before dedup (parquet)
-#   removed/<run_name>/<reason>/<language>/  the pages each filter dropped (jsonl), e.g. removed/<run_name>/gopher_qual/tel_Telu/
-#                               (removed/<run_name>/url/ for the url filter, removed/<run_name>/dedup/<language>/ for duplicates)
-#   minhash/<run_name>/<language>/  dedup work files of this batch (can be deleted when the batch is done)
+# where everything is written. Keep the same folder for every batch and source. Inside it you get:
+#   output/<SOURCE>/<language>/<run_name>/   final result (parquet: text, id, metadata), e.g. output/cc/hin_Deva/batch_2026-12-16/
+#   filtered/<SOURCE>/<run_name>/<language>/ the pages that passed the filters, before dedup (parquet)
+#   removed/<SOURCE>/<run_name>/<reason>/<language>/  the pages each filter dropped (jsonl), e.g. .../gopher_qual/tel_Telu/
+#                               (.../url/ for the url filter, .../dedup/<language>/ for duplicates)
+#   minhash/<SOURCE>/<run_name>/<language>/  dedup work files of this batch (can be deleted when the batch is done)
 #   minhash_index/<language>/       MinHash signatures of every batch so far: new batches are deduplicated against it
-#   logs/<run_name>/filter/stats.json  how many pages went in and out of every step (and kept_<language> counts)
-#   logs/<run_name>/<language>/     logs of the dedup jobs
+#   logs/<SOURCE>/<run_name>/       Slurm logs and stats of every job, manifest.json (what was run, with which code,
+#                                   versions and input files), report.md (written by --report)
+#   history.jsonl                   one line per batch (written by --report)
 output: /projects/data/home_backup2/sandipan/Data_Processing/output_intemediate/soket_datatrove
 
 # name of this batch of data: a new name for every new batch (e.g. the date). All its files, logs and Slurm

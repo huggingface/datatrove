@@ -1,0 +1,188 @@
+import gzip
+import importlib.util
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from unittest import mock
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import yaml
+
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+OPS = os.path.join(ROOT, "scripts/nl_filter/pipeline_ops.py")
+SCRIPT_CONFIG = os.path.join(ROOT, "scripts/configs/filter_nl_multilingual.yaml")
+CONFIGS = os.path.join(ROOT, "scripts/configs/fineweb2_languages")
+
+
+def load_ops():
+    spec = importlib.util.spec_from_file_location("pipeline_ops", OPS)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class OpsTestCase(unittest.TestCase):
+    def setUp(self):
+        self.ops = load_ops()
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        with open(SCRIPT_CONFIG) as f:
+            self.config = yaml.safe_load(f)
+        raw = os.path.join(self.tmp, "root/raw/cc/seg0/warc")
+        os.makedirs(raw)
+        for i in range(2):
+            with gzip.open(os.path.join(raw, f"{i}.warc.gz"), "wb") as f:
+                f.write(b"x")
+        venv = os.path.join(self.tmp, "venv/bin")
+        os.makedirs(venv)
+        for name in ("activate", "python"):
+            open(os.path.join(venv, name), "w").close()
+        self.config["input"] = {"root": f"{self.tmp}/root", "source": "cc", "type": "web", "limit": -1}
+        self.config.update(output=f"{self.tmp}/out", run_name="b1", language_configs=os.path.abspath(CONFIGS))
+        self.config["slurm"].update(tasks=2, venv_path=f"{venv}/activate", sbatch_args={})
+        # no Slurm commands in tests unless a test says otherwise
+        patcher = mock.patch.object(self.ops, "_sinfo", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class TestPreflight(OpsTestCase):
+    def test_good_config(self):
+        errors, warnings, notes = self.ops.preflight(self.config)
+        self.assertEqual(errors, [])
+        self.assertTrue(any("sinfo" in w for w in warnings))
+        self.assertEqual(notes, [])
+
+    def test_errors(self):
+        cases = {
+            "no files": lambda c: c["input"].update(glob="*.nothing"),
+            "missing config": lambda c: c.update(languages=["hin_Deva", "xxx_Latn"]),
+            "venv": lambda c: c["slurm"].update(venv_path=f"{self.tmp}/missing/activate"),
+            "space": lambda c: c["slurm"].update(venv_path=f"{self.tmp}/a b/activate"),
+            "bad name": lambda c: c.update(run_name="a/b"),
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                config = json.loads(json.dumps(self.config))
+                change(config)
+                errors, _, _ = self.ops.preflight(config)
+                self.assertTrue(errors, name)
+
+    def test_more_tasks_than_files(self):
+        self.config["slurm"]["tasks"] = 5
+        _, warnings, _ = self.ops.preflight(self.config)
+        self.assertTrue(any("only 2 input files" in w for w in warnings))
+
+    def test_partition_and_nodes(self):
+        self.config["slurm"]["sbatch_args"] = {"nodelist": "node1"}
+        answers = {
+            "partition missing": ["", ""],
+            "node missing": ["node1 idle\n", ""],
+            "node drained": ["node1 drain\n", "node1 drain\n"],
+        }
+        for name, outputs in answers.items():
+            with self.subTest(name), mock.patch.object(self.ops, "_sinfo", side_effect=outputs):
+                errors, _, _ = self.ops.preflight(self.config)
+                self.assertTrue(errors, name)
+        with mock.patch.object(self.ops, "_sinfo", side_effect=["node1 idle\n", "node1 idle\n"]):
+            self.assertEqual(self.ops.preflight(self.config)[0], [])
+
+    def test_resume_note(self):
+        os.makedirs(f"{self.tmp}/out/logs/cc/b1/filter/completions")
+        open(f"{self.tmp}/out/logs/cc/b1/filter/completions/00000", "w").close()
+        _, _, notes = self.ops.preflight(self.config)
+        self.assertTrue(any("1 filter tasks already done" in n for n in notes))
+
+
+class TestManifest(OpsTestCase):
+    def test_manifest(self):
+        path = self.ops.write_manifest(self.config, SCRIPT_CONFIG, "filter")
+        with open(path) as f:
+            manifest = json.load(f)
+        self.assertEqual((manifest["source"], manifest["run_name"], manifest["action"]), ("cc", "b1", "filter"))
+        self.assertEqual(manifest["input"]["files"], 2)
+        self.assertEqual(len(manifest["code"]["commit"]), 40)
+        self.assertIn("datatrove", manifest["versions"])
+        self.assertEqual(len(manifest["language_configs_sha256"]), 64)
+        logs = f"{self.tmp}/out/logs/cc/b1"
+        self.assertTrue(os.path.isfile(f"{logs}/manifest.json"))
+        with open(f"{logs}/input_files_filter.txt") as f:
+            self.assertEqual(len(f.readlines()), 2)
+
+
+class TestReport(OpsTestCase):
+    def make_batch(self):
+        """the files of a batch: a filter job of 2 tasks (one failed), dedup of hin_Deva, dropped pages"""
+        logs, out = f"{self.tmp}/out/logs/cc/b1", f"{self.tmp}/out"
+        for job, tasks, done in (("filter", 2, [0]), ("hin_Deva/minhash_4_filter", 2, [0, 1])):
+            os.makedirs(f"{logs}/{job}/completions")
+            os.makedirs(f"{logs}/{job}/logs")
+            os.makedirs(f"{logs}/{job}/stats")
+            with open(f"{logs}/{job}/executor.json", "w") as f:
+                json.dump({"tasks": tasks}, f)
+            for rank in done:
+                open(f"{logs}/{job}/completions/{rank:05d}", "w").close()
+        with open(f"{logs}/filter/logs/task_00001.log", "w") as f:
+            f.write("starting\nERROR boom: out of memory\n")
+        stats = [
+            {"name": "📖 - READER: 🕷 Warc", "stats": {"documents": 10}},
+            {
+                "name": "🔻 - FILTER: per-language",
+                "stats": {"total": 8, "forwarded": 3, "dropped": 5, "kept_hin_Deva": 3},
+            },
+        ]
+        with open(f"{logs}/filter/stats/00000.json", "w") as f:
+            json.dump(stats, f)
+        for reason, lang, n in (("gopher_qual", "hin_Deva", 2), ("gopher_rep", "tam_Taml", 3)):
+            os.makedirs(f"{out}/removed/cc/b1/{reason}/{lang}")
+            with open(f"{out}/removed/cc/b1/{reason}/{lang}/00000.jsonl", "w") as f:
+                f.write("{}\n" * n)
+        os.makedirs(f"{out}/removed/cc/b1/dedup/hin_Deva")
+        with open(f"{out}/removed/cc/b1/dedup/hin_Deva/00000.jsonl", "w") as f:
+            f.write("{}\n")
+        os.makedirs(f"{out}/output/cc/hin_Deva/b1")
+        pq.write_table(pa.table({"text": ["a", "b"]}), f"{out}/output/cc/hin_Deva/b1/00000.parquet")
+
+    def test_report(self):
+        self.make_batch()
+        report, summary = self.ops.build_report(self.config, "python run.py --config x.yaml")
+        self.assertIn("| filter | 1/2 | 1 unfinished (running or failed) |", report)
+        self.assertIn("| dedup hin_Deva (1/4 jobs) | 2/2 | done |", report)
+        self.assertIn("ERROR boom: out of memory", report)
+        self.assertIn("python run.py --config x.yaml", report)  # retry command
+        self.assertIn("| hin_Deva | 3 | 2 | 0 | 1 | 2 |", report)
+        self.assertIn("| tam_Taml | 0 | 0 | 3 | 0 | 0 |", report)
+        self.assertEqual(summary["status"], "incomplete")
+        self.assertEqual((summary["pages_read"], summary["kept_by_filters"], summary["final"]), (10, 3, 2))
+
+    def test_nothing_left_after_dedup_is_zero(self):
+        """a batch whose pages were all duplicates: final 0, not unknown"""
+        self.make_batch()
+        shutil.rmtree(f"{self.tmp}/out/output/cc/hin_Deva/b1")
+        report, summary = self.ops.build_report(self.config, "cmd")
+        self.assertIn("| hin_Deva | 3 | 2 | 0 | 1 | 0 |", report)
+        self.assertEqual(summary["final"], 0)
+
+    def test_history_keeps_one_line_per_batch(self):
+        self.make_batch()
+        for _ in range(2):
+            self.ops.write_report(self.config, "cmd")
+        self.config["run_name"] = "b2"
+        self.ops.write_report(self.config, "cmd")
+        with open(f"{self.tmp}/out/history.jsonl") as f:
+            history = [json.loads(line) for line in f]
+        self.assertEqual([entry["run_name"] for entry in history], ["b1", "b2"])
+        self.assertTrue(os.path.isfile(f"{self.tmp}/out/logs/cc/b1/report.md"))
+
+    def test_report_before_submit(self):
+        report, summary = self.ops.build_report(self.config, "cmd")
+        self.assertIn("| filter | – | not submitted |", report)
+        self.assertEqual(summary["status"], "incomplete")
+
+
+if __name__ == "__main__":
+    unittest.main()
