@@ -13,6 +13,9 @@ URL_WORDS = {
     "antarvasna", "escort", "escorts", "callgirl", "callgirls", "xvideos", "xhamster", "redtube", "youporn",
 }  # fmt: skip
 URL_SUBSTRINGS = ("porn", "xnxx", "xvideo", "xhamster", "hentai", "xxx")
+# URL words that also appear on news, health and shop pages (same-sex marriage, sex education, uni-sex jewellery):
+# alone they need at least one adult word in the text too
+WEAK_URL_WORDS = {"sex", "sexy", "nude", "nudes"}
 
 # adult words in the text, in English and in each Indic script. Whole words only (no "लंड" in "नेदरलंड"), and words
 # that are rarely used outside adult pages (not e.g. अश्लील "obscene", which news uses)
@@ -46,12 +49,16 @@ TEXT_WORDS = {
 STRIP = string.punctuation + "।॥…“”‘’«»|–—۔،؟"
 
 
-def url_is_adult(url: str) -> bool:
-    """Does the URL (host or path) look like an adult site's?"""
+def url_adult_words(url: str) -> set[str]:
+    """The adult words in the URL (host or path), e.g. {"porn"} for pornone.top. Empty for a normal URL."""
     url = url.lower()
-    if any(part in url for part in URL_SUBSTRINGS):
-        return True
-    return any(part in URL_WORDS for part in re.split(r"[^a-z0-9]+", url))
+    found = {part for part in URL_SUBSTRINGS if part in url}
+    return found | {part for part in re.split(r"[^a-z0-9]+", url) if part in URL_WORDS}
+
+
+def url_is_adult(url: str) -> bool:
+    """Does the URL (host or path) look like an adult site's? (weak words like "sex" count here)"""
+    return bool(url_adult_words(url))
 
 
 class AdultContentFilter(BaseFilter):
@@ -83,10 +90,12 @@ class AdultContentFilter(BaseFilter):
         self.check_url = check_url
 
     def filter(self, doc: Document) -> bool | tuple[bool, str]:
-        if self.check_url and url_is_adult(doc.metadata.get("url") or ""):
-            return False, "adult_url"
         words = [word.strip(STRIP).lower() for word in doc.text.split()]
         hits = sum(word in TEXT_WORDS for word in words)
+        url_words = url_adult_words(doc.metadata.get("url") or "") if self.check_url else set()
+        # a weak URL word alone (sex, nude) also needs an adult word in the text
+        if url_words and (url_words - WEAK_URL_WORDS or hits):
+            return False, "adult_url"
         if hits >= self.min_words and hits / max(len(words), 1) >= self.min_ratio:
             return False, "adult_words"
         return True
