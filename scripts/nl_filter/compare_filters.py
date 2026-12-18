@@ -50,7 +50,9 @@ def _status(rows: list[dict]) -> list[tuple[str, str]]:
             metadata = {"url": row["url"], "language": lang, "language_script": script}
             metadata["language_score"] = row["score"]
             doc = Document(text=row["text"], id="x", metadata=metadata)
-            keep, _ = get_filter_result(_state["url"].filter(doc))
+            keep = True
+            if row["url"]:  # no URL: plain-text (non-web) input, which the pipeline does not run the URL filter on
+                keep, _ = get_filter_result(_state["url"].filter(doc))
             if not keep:
                 result.append("url_filter")
                 continue

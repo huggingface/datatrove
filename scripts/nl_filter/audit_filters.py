@@ -28,16 +28,20 @@ RULES = ("language_score", "gopher_rep", "fineweb_qual", "gopher_qual", "c4")
 
 
 def audit_file(args: tuple[str, str, dict]) -> list[dict]:
-    """All the pages of one WARC file, with the result of every rule."""
+    """All the pages of one file, with the result of every rule. A .warc.gz file goes through Trafilatura; a .parquet
+    file (columns doc_id and text, e.g. a sample of Sangraha) already holds plain text."""
     path, config_folder, aliases = args
     from datatrove.pipeline.extractors import Trafilatura
     from datatrove.pipeline.filters import LanguageFilter, PerLanguageFilter
     from datatrove.pipeline.filters.base_filter import get_filter_result
-    from datatrove.pipeline.readers import WarcReader
+    from datatrove.pipeline.readers import ParquetReader, WarcReader
     from datatrove.utils.scripts import script_share
 
-    reader = WarcReader(os.path.dirname(path), glob_pattern=os.path.basename(path))
-    docs = Trafilatura(favour_precision=True).run(reader.run())
+    folder, name = os.path.dirname(path), os.path.basename(path)
+    if path.endswith(".parquet"):
+        docs = ParquetReader(folder, glob_pattern=name, text_key="text", id_key="doc_id").run()
+    else:
+        docs = Trafilatura(favour_precision=True).run(WarcReader(folder, glob_pattern=name).run())
     docs = LanguageFilter(backend="glotlid", label_only=True).run(docs)
     per_language = PerLanguageFilter(config_folder)
     rows = []
@@ -46,7 +50,7 @@ def audit_file(args: tuple[str, str, dict]) -> list[dict]:
         lang = aliases.get(label, label)
         row = {
             "file": os.path.basename(path),
-            "url": doc.metadata.get("url"),
+            "url": doc.metadata.get("url") or "",
             "glotlid": label,
             "language": lang,
             "score": float(doc.metadata.get("language_score", 0)),
@@ -123,8 +127,9 @@ def main() -> None:
         pq.write_table(pa.Table.from_pylist(rows), os.path.join(parts, f"{name}.parquet"))
         return
     files = sorted(glob.glob(os.path.join(args.warc_folder, "*.warc.gz")))
+    files += sorted(glob.glob(os.path.join(args.warc_folder, "*.parquet")))
     if not files:
-        sys.exit(f"no .warc.gz files in {args.warc_folder}")
+        sys.exit(f"no .warc.gz or .parquet files in {args.warc_folder}")
     running: list[subprocess.Popen] = []
     for path in files:
         while len(running) >= args.workers:

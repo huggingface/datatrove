@@ -1,0 +1,4 @@
+# Indic override of the FineWeb-2 values (../fineweb2_languages): only these keys change.
+# Measured on a Sangraha sample (ai4bharat/sangraha verified web text), see README.md in this folder.
+# the alpha rule counted punctuation (। , . - : |) as words without letters, and dropped good news and articles
+alpha_ignore_punctuation: true

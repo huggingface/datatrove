@@ -14,6 +14,10 @@ set it. To turn this off, set `language_overrides: null` in `filter_nl_multiling
   of those pages were real content (news, articles, literature).
 - **Comparison.** `scripts/nl_filter/compare_filters.py` gives the before/after on the same pages.
 
+Small languages that CLD2 cannot tag (Santali, Manipuri, Bodo, Dogri, Konkani, Maithili, Kashmiri) were measured the
+same way on up to 500 pages each of [Sangraha](https://huggingface.co/datasets/ai4bharat/sangraha) verified web text.
+Sangraha is already cleaned, so this shows good pages that are dropped, not junk that gets through.
+
 ## Changes
 
 | Value | Languages | FineWeb-2 → here | Why |
@@ -22,6 +26,9 @@ set it. To turn this off, set `language_overrides: null` in `filter_nl_multiling
 | `language_score` | hin_Deva | 0.692 → 0.5 | Good Hindi news scored 0.5–0.69: GlotLID splits its score between Hindi and close languages (Angika, Awadhi). Below 0.5, almost no page passes the other rules. |
 | `stopwords` | tel_Telu | 9 words → 22 | The FineWeb-2 list had words from village articles (గ్రామం village, దూరంలో at a distance, కేంద్రం centre). The new list is the words found on the most Telugu pages. |
 | `min_stop_words` | tam_Taml, mal_Mlym | 2 → 1 | These languages join words together, so short real news pages have few separate common words. |
+| `alpha_ignore_punctuation` | mai_Deva, mni_Beng, sat_Olck, gom_Deva, brx_Deva, doi_Deva | off → on | Same as above: all 73 alpha-only drops of Manipuri, Konkani, Santali and Bodo pass with it. Dogri had only 12 pages, so it was not measured; the tokenizer issue is the same as Hindi's. |
+| `stopwords` | gom_Deva | 9 words → 24 | Village-article words again (गांवांत "in the village", on 6% of pages). They dropped 37 real Goa news pages; all 37 pass with the new list. |
+| `stopwords` | brx_Deva | 9 words → 17 | Bodo joins words (आसामाव, आरबनि). The new list rescues 40 of 47 dropped news pages. |
 
 ## Result on the sample (pages kept, before → after)
 
@@ -30,8 +37,19 @@ urd 51% → 57%, snd 48% → 73%, pan 46% → 55%, ory 57% → 74%, kan 41% → 
 
 Gujarati gained 49 good pages but lost 32 adult pages; the adult filter is set in the main config, not here.
 
+Result on the Sangraha sample, for pages GlotLID labels as the language (before → after): mai 219 → 310 of 350,
+gom 282 → 333 of 339, brx 416 → 461 of 495, mni 357 → 387 of 399, sat 50 → 80 of 110.
+
+A separate fix not in this folder: FineWebQualityFilter's line_punct rule now ignores trailing spaces. Sangraha lines
+end with "। " and were dropped (66 Maithili, 15 Santali pages). Trafilatura output has no trailing spaces, so web
+results do not change.
+
 ## Not covered
 
-- **No sample:** sat_Olck, mni_Beng, brx_Deva, doi_Deva, gom_Deva and mai_Deva (CLD2 does not tag them), and
-  kas_Arab (10 pages). Their FineWeb-2 values are unchanged.
+- **Kashmiri:** Sangraha's Kashmiri text uses a broken legacy font encoding: GlotLID labels only 2 of 297 pages as
+  kas_Arab. The CC sample had 10 pages. The FineWeb-2 values are unchanged.
+- **Dogri:** only 54 pages in Sangraha, and 12 labelled doi_Deva (most are Hindi).
+- **GlotLID labels:** romanised Konkani was labelled uzn_Latn (Uzbek) on 63 of 500 pages, and 99 of 500 Manipuri pages
+  are romanised (mni_Latn). These go to other language folders; no alias was added.
+- **Junk side for the small languages:** not measured, because Sangraha is already cleaned.
 - **Language:** the pages were read for "real content vs junk", not by native speakers.

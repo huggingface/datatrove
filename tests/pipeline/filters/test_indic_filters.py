@@ -127,3 +127,15 @@ class TestPipelineConfig(unittest.TestCase):
         self.assertEqual(config["language_overrides"], os.path.join(tmp, "over"))
         main = module.load_config(os.path.join(ROOT, "scripts/configs/filter_nl_multilingual.yaml"))
         self.assertTrue(os.path.isdir(main["language_overrides"]))
+
+
+class TestLinePunctTrailingSpace(unittest.TestCase):
+    def test_line_ending_with_space_after_full_stop(self):
+        """Plain-text sources (e.g. Sangraha) end lines with "। ": the full stop still counts."""
+        from datatrove.pipeline.filters import FineWebQualityFilter
+
+        step = FineWebQualityFilter(line_punct_thr=0.5, short_line_thr=999, char_duplicates_ratio=1, new_line_ratio=1)
+        text = "\n".join(["पटना मे आइ बहुत लोक सब एकत्रित भेल अछि। "] * 4)
+        self.assertTrue(step.filter(Document(text=text, id="1")))
+        no_stop = "\n".join(["पटना मे आइ बहुत लोक सब एकत्रित भेल अछि "] * 4)
+        self.assertEqual(step.filter(Document(text=no_stop, id="1")), (False, "line_punct_ratio"))

@@ -1,0 +1,4 @@
+# Indic override of the FineWeb-2 values (../fineweb2_languages): only these keys change.
+# Only 12 Dogri pages in the sample: too few to measure. Same word-tokenizer issue as Hindi, so the same fix.
+# the alpha rule counted punctuation (। , . - : |) as words without letters, and dropped good news and articles
+alpha_ignore_punctuation: true

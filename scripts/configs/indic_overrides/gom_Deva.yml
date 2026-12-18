@@ -1,0 +1,7 @@
+# Indic override of the FineWeb-2 values (../fineweb2_languages): only these keys change.
+# Measured on a Sangraha sample (ai4bharat/sangraha verified web text), see README.md in this folder.
+# the alpha rule counted punctuation (। , . - : |) as words without letters, and dropped good news and articles
+alpha_ignore_punctuation: true
+# FineWeb-2 list had village-article words (गांवांत in the village, उपलब्ध available, अंतराचेर at a distance) found on
+# under 6% of pages, and dropped real Goa news. Replaced by common words found on 18-99% of Konkani pages
+stopwords: [आनी, एका, कडेन, ह्या, खातीर, अशें, आसा, हांणी, ही, एक, ना, जाल्यार, पूण, हो, केली, आसात, तो, तांणी, केलो, ती, चड, आपल्या, आमी, म्हूण]
