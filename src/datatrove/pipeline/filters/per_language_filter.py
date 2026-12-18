@@ -90,7 +90,7 @@ class PerLanguageFilter(BaseFilter):
             per reason and language
         language_aliases: GlotLID labels to treat as another language, e.g. {"anp_Deva": "hin_Deva"}: GlotLID often
             labels Hindi as a close Hindi-belt language (Angika, Bhojpuri, Magahi, ...). The document then gets the
-            new language (and its filters, folder and minimum score); the GlotLID label is kept in
+            new language (and its filters, folder and minimum score). Every page keeps its GlotLID label in
             metadata["glotlid_language"]
         override_folder: optional folder of <language>_<script>.yml files with only the values to change, laid
             over the config_folder ones (e.g. tuned Indic thresholds). Can also set alpha_ignore_punctuation and
@@ -159,10 +159,12 @@ class PerLanguageFilter(BaseFilter):
 
     def filter(self, doc: Document) -> bool | tuple[bool, str]:
         lang_script = f"{doc.metadata['language']}_{doc.metadata['language_script']}"
+        # on every page, renamed or not: pages of one language are written to the same parquet file, which needs
+        # the same metadata fields on all of them
+        doc.metadata["glotlid_language"] = lang_script
         if lang_script in self.language_aliases:
             target = self.language_aliases[lang_script]
             self.stat_update(f"renamed_{lang_script}")
-            doc.metadata["glotlid_language"] = lang_script
             doc.metadata["language"], doc.metadata["language_script"] = target.split("_")
             lang_script = target
         filters = self.get_filters(lang_script)

@@ -36,6 +36,17 @@ class TestAdultContentFilter(unittest.TestCase):
         self.assertEqual(step.filter(doc("hin_Deva", "x", url="https://pornone.top/hi/")), (False, "adult_url"))
         # whole words only: लंड is not matched in नेदरलंड (Netherlands)
         self.assertTrue(step.filter(doc("mar_Deva", "नेदरलंड नेदरलंड नेदरलंड संघाने सामना जिंकला.")))
+        # "sex" alone in the URL is not enough: news and shop pages use it
+        self.assertTrue(
+            step.filter(doc("eng_Latn", "Thousands marched in Paris.", url="https://a.com/same-sex-marriage"))
+        )
+        self.assertTrue(step.filter(doc("eng_Latn", "Bracelets for all.", url="https://shop.in/uni-sex-jewellery")))
+        self.assertEqual(
+            step.filter(doc("eng_Latn", "Watch porn videos.", url="https://a.com/sex-chat")), (False, "adult_url")
+        )
+        self.assertEqual(
+            step.filter(doc("eng_Latn", "Book now.", url="https://a.com/escorts/x")), (False, "adult_url")
+        )
         # a few mentions in a long article are kept (min_ratio)
         article = "सेक्स शिक्षा पर लेख। " * 3 + "स्वास्थ्य और जानकारी के बारे में बात। " * 200
         self.assertTrue(step.filter(doc("hin_Deva", article)))
@@ -139,3 +150,25 @@ class TestLinePunctTrailingSpace(unittest.TestCase):
         self.assertTrue(step.filter(Document(text=text, id="1")))
         no_stop = "\n".join(["पटना मे आइ बहुत लोक सब एकत्रित भेल अछि "] * 4)
         self.assertEqual(step.filter(Document(text=no_stop, id="1")), (False, "line_punct_ratio"))
+
+
+@require_nltk
+class TestRenamedAndNormalPagesInOneFile(unittest.TestCase):
+    def test_same_metadata_fields(self):
+        """Renamed (anp_Deva -> hin_Deva) and normal Hindi pages go to the same parquet file: same fields needed."""
+        from datatrove.pipeline.readers import ParquetReader
+        from datatrove.pipeline.writers import ParquetWriter
+
+        step = PerLanguageFilter(CONFIGS, language_aliases={"anp_Deva": "hin_Deva"})
+        pages = [doc("hin_Deva", "x"), doc("anp_Deva", "x")]
+        for page in pages:
+            step.filter(page)  # dropped (short text), but the metadata is set before the rules run
+        self.assertEqual([p.metadata["glotlid_language"] for p in pages], ["hin_Deva", "anp_Deva"])
+        self.assertEqual(set(pages[0].metadata), set(pages[1].metadata))
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        with ParquetWriter(tmp, output_filename="out.parquet", batch_size=1) as writer:
+            for i, page in enumerate(pages):
+                page.id = str(i)
+                writer.write(page, rank=0)
+        self.assertEqual(len(list(ParquetReader(tmp).run())), 2)
