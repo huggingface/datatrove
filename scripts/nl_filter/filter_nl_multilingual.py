@@ -200,6 +200,10 @@ def build_executor(config: dict) -> SlurmPipelineExecutor:
                 languages=config["languages"],
                 # e.g. anp_Deva -> hin_Deva: GlotLID often labels Hindi as a close Hindi-belt language
                 language_aliases=config.get("language_aliases"),
+                # tuned values (e.g. Indic) laid over the FineWeb-2 ones, the adult filter and the script check
+                override_folder=config.get("language_overrides"),
+                adult_filter=config.get("adult_filter", False),
+                min_script_share=config.get("min_script_share"),
                 exclusion_writer=JsonlWriter(
                     removed,
                     # reason/language/file, e.g. removed/<SOURCE>/<run>/gopher_qual/hin_Deva/00000.jsonl
@@ -486,7 +490,10 @@ def load_config(path: str) -> dict:
     with open(path) as f:
         config = yaml.safe_load(f)
     # a relative language_configs path is taken from the folder of the yaml file, so it works from any folder
-    config["language_configs"] = os.path.join(os.path.dirname(os.path.abspath(path)), config["language_configs"])
+    folder = os.path.dirname(os.path.abspath(path))
+    config["language_configs"] = os.path.join(folder, config["language_configs"])
+    if config.get("language_overrides"):
+        config["language_overrides"] = os.path.join(folder, config["language_overrides"])
     return config
 
 

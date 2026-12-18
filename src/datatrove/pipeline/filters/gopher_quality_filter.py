@@ -27,6 +27,7 @@ class GopherQualityFilter(BaseFilter):
         stop_words: list[str] | None = None,
         exclusion_writer: DiskWriter = None,
         language: str = Languages.english,
+        alpha_ignore_punctuation: bool = False,
     ):
         """
         Filter to apply Gopher's quality heuristic rules.
@@ -44,6 +45,10 @@ class GopherQualityFilter(BaseFilter):
             min_stop_words:
             stop_words:
             exclusion_writer:
+            language: which word tokenizer to use
+            alpha_ignore_punctuation: in the max_non_alpha_words_ratio rule, don't count words made only of
+                punctuation (। , . - : |). Some word tokenizers (e.g. Indic ones) return punctuation as words, so
+                news with many commas and dandas fails the rule. Numbers still count as non-alpha words
         """
         super().__init__(exclusion_writer)
         self.min_doc_words = min_doc_words
@@ -57,6 +62,7 @@ class GopherQualityFilter(BaseFilter):
         self.min_stop_words = min_stop_words
         self.stop_words = set(STOP_WORDS if stop_words is None else stop_words)
         self.language = language
+        self.alpha_ignore_punctuation = alpha_ignore_punctuation
 
     def filter(self, doc: Document) -> bool | tuple[bool, str]:
         """
@@ -111,12 +117,14 @@ class GopherQualityFilter(BaseFilter):
             return False, "gopher_too_many_end_ellipsis"
 
         # that 80 % of words in a document contain at least one alphabetic character
-        if (
-            self.max_non_alpha_words_ratio
+        if self.max_non_alpha_words_ratio:
+            alpha_words = sum([any((c.isalpha() for c in w)) for w in words])
+            counted = n_words
+            if self.alpha_ignore_punctuation:  # only words with a letter or a digit
+                counted = sum([any((c.isalnum() for c in w)) for w in words])
             # nb of words with at least 1 alpha char < 0.8
-            and sum([any((c.isalpha() for c in w)) for w in words]) / n_words < self.max_non_alpha_words_ratio
-        ):
-            return False, "gopher_below_alpha_threshold"
+            if alpha_words / max(counted, 1) < self.max_non_alpha_words_ratio:
+                return False, "gopher_below_alpha_threshold"
 
         # stop word filter
         if self.min_stop_words and len(self.stop_words.intersection(set(words))) < self.min_stop_words:

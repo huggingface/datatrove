@@ -37,6 +37,7 @@ from ...utils import require_nltk
 
 ROOT = os.path.join(os.path.dirname(__file__), "../../..")
 CONFIGS = os.path.join(ROOT, "scripts/configs/fineweb2_languages")
+OVERRIDES = os.path.join(ROOT, "scripts/configs/indic_overrides")
 SCRIPT = os.path.join(ROOT, "scripts/nl_filter/filter_nl_multilingual.py")
 SCRIPT_CONFIG = os.path.join(ROOT, "scripts/configs/filter_nl_multilingual.yaml")
 
@@ -130,6 +131,7 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
         self.config["run_name"] = "b1"
         self.config["input"]["source"] = "cc"
         self.config["language_configs"] = os.path.abspath(CONFIGS)
+        self.config["language_overrides"] = os.path.abspath(OVERRIDES)
 
     def test_pipeline(self):
         executor = self.script.build_executor(self.config)

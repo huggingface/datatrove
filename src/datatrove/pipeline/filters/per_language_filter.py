@@ -4,6 +4,7 @@ from functools import partial
 import yaml
 
 from datatrove.data import Document
+from datatrove.pipeline.filters.adult_filter import AdultContentFilter
 from datatrove.pipeline.filters.base_filter import BaseFilter, get_filter_result
 from datatrove.pipeline.filters.c4_filters import C4QualityFilter
 from datatrove.pipeline.filters.fineweb_quality_filter import FineWebQualityFilter
@@ -11,6 +12,7 @@ from datatrove.pipeline.filters.gopher_quality_filter import GopherQualityFilter
 from datatrove.pipeline.filters.gopher_repetition_filter import GopherRepetitionFilter
 from datatrove.pipeline.filters.lambda_filter import LambdaFilter
 from datatrove.pipeline.writers.disk_base import DiskWriter
+from datatrove.utils.scripts import script_share
 from datatrove.utils.word_tokenizers import load_word_tokenizer
 
 
@@ -66,7 +68,9 @@ def fineweb2_filters(lang_script: str, config: dict) -> list:
                 min_avg_word_length=config["min_avg_word_length"],
                 stop_words=config["stopwords"],  # the most common words of this language
                 max_non_alpha_words_ratio=config["max_non_alpha_words_ratio"],
-                min_stop_words=2,
+                min_stop_words=config.get("min_stop_words", 2),  # FineWeb-2: always 2 (can be set in the overrides)
+                # not in FineWeb-2: don't count punctuation as words in the alpha rule (set in the overrides)
+                alpha_ignore_punctuation=config.get("alpha_ignore_punctuation", False),
             ),
         ),
         # FineWeb-2 does not apply the C4 filters
@@ -88,6 +92,13 @@ class PerLanguageFilter(BaseFilter):
             labels Hindi as a close Hindi-belt language (Angika, Bhojpuri, Magahi, ...). The document then gets the
             new language (and its filters, folder and minimum score); the GlotLID label is kept in
             metadata["glotlid_language"]
+        override_folder: optional folder of <language>_<script>.yml files with only the values to change, laid
+            over the config_folder ones (e.g. tuned Indic thresholds). Can also set alpha_ignore_punctuation and
+            min_stop_words
+        adult_filter: first drop adult pages (AdultContentFilter), reason "adult", in every language
+        min_script_share: drop pages where less than this share of the letters is in the script of their language
+            label (e.g. a "hin_Deva" page that is mostly Latin or Chinese), reason "wrong_script". None = off.
+            Only for scripts known to datatrove.utils.scripts
     """
 
     name = "🌐 Per-language filters"
@@ -98,8 +109,16 @@ class PerLanguageFilter(BaseFilter):
         languages: list[str] | None = None,
         exclusion_writer: DiskWriter | None = None,
         language_aliases: dict[str, str] | None = None,
+        override_folder: str | None = None,
+        adult_filter: bool = False,
+        min_script_share: float | None = None,
     ):
         super().__init__(exclusion_writer)
+        if override_folder and not os.path.isdir(override_folder):
+            raise FileNotFoundError(f"language override folder {override_folder} does not exist")
+        self.override_folder = override_folder
+        self.adult_filter = adult_filter
+        self.min_script_share = min_script_share
         if not os.path.isdir(config_folder):
             raise FileNotFoundError(f"language config folder {config_folder} does not exist")
         self.config_folder = config_folder
@@ -124,10 +143,18 @@ class PerLanguageFilter(BaseFilter):
                     self._filters[lang_script] = "no_tokenizer"
                 else:
                     if lang_script == "eng_Latn":
-                        self._filters[lang_script] = english_filters()
+                        filters = english_filters()
                     else:
                         with open(config_file) as f:
-                            self._filters[lang_script] = fineweb2_filters(lang_script, yaml.safe_load(f))
+                            config = yaml.safe_load(f)
+                        override_file = os.path.join(self.override_folder or "", f"{lang_script}.yml")
+                        if self.override_folder and os.path.isfile(override_file):
+                            with open(override_file) as f:
+                                config.update(yaml.safe_load(f) or {})
+                        filters = fineweb2_filters(lang_script, config)
+                    if self.adult_filter:
+                        filters = [("adult", AdultContentFilter()), *filters]
+                    self._filters[lang_script] = filters
         return self._filters[lang_script]
 
     def filter(self, doc: Document) -> bool | tuple[bool, str]:
@@ -141,6 +168,10 @@ class PerLanguageFilter(BaseFilter):
         filters = self.get_filters(lang_script)
         if isinstance(filters, str):  # this language is not processed
             return False, filters
+        if self.min_script_share is not None:
+            share = script_share(doc.text, lang_script.split("_")[-1])
+            if share is not None and share < self.min_script_share:
+                return False, "wrong_script"
         for name, language_filter in filters:
             keep, _ = get_filter_result(language_filter.filter(doc))
             if not keep:

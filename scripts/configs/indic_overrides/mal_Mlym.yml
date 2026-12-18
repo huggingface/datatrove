@@ -1,0 +1,6 @@
+# Indic override of the FineWeb-2 values (../fineweb2_languages): only these keys change.
+# Measured on a Common Crawl sample (CC-MAIN-2024-51, max 5 pages per site), see README.md in this folder.
+# the alpha rule counted punctuation (। , . - : |) as words without letters, and dropped good news and articles
+alpha_ignore_punctuation: true
+# Malayalam joins words, so short real pages have few separate common words. FineWeb-2: 2
+min_stop_words: 1

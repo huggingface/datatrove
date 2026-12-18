@@ -68,6 +68,18 @@ language_aliases:
 # a relative path is taken from the folder of this yaml file
 language_configs: fineweb2_languages
 
+# values that replace FineWeb-2's for some languages (only the changed keys, each with the reason), measured on Indian
+# web pages: see indic_overrides/README.md. null = FineWeb-2 values only
+language_overrides: indic_overrides
+
+# drop adult pages (adult URL, or many adult words in English or an Indic script) before the other filters.
+# The URL blocklist misses many new adult sites. Dropped pages: removed/<SOURCE>/<run>/adult/<language>/
+adult_filter: true
+
+# drop pages where less than this share of the letters is in the script of their language (e.g. "hin_Deva" pages
+# that are mostly English or Chinese): removed/.../wrong_script/. null = off
+min_script_share: 0.5
+
 pii:
   # emails and IP addresses are always masked. true = also mask phone numbers (Indian mobiles and landlines, and any
   # number written with a + country code): +91 98765 43210 -> +91 00000 00000

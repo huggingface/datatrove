@@ -43,6 +43,7 @@ class OpsTestCase(unittest.TestCase):
             open(os.path.join(venv, name), "w").close()
         self.config["input"] = {"root": f"{self.tmp}/root", "source": "cc", "type": "web", "limit": -1}
         self.config.update(output=f"{self.tmp}/out", run_name="b1", language_configs=os.path.abspath(CONFIGS))
+        self.config["language_overrides"] = os.path.abspath(os.path.join(CONFIGS, "../indic_overrides"))
         self.config["slurm"].update(tasks=2, venv_path=f"{venv}/activate", sbatch_args={})
         # no Slurm commands in tests unless a test says otherwise
         patcher = mock.patch.object(self.ops, "_sinfo", return_value=None)

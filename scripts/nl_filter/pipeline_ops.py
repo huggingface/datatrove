@@ -237,6 +237,9 @@ def preflight(config: dict, check_slurm: bool = True) -> tuple[list[str], list[s
 
     # languages
     configs = config["language_configs"]
+    overrides = config.get("language_overrides")
+    if overrides and not os.path.isdir(overrides):
+        errors.append(f"language_overrides: folder {overrides} does not exist")
     if not os.path.isdir(configs):
         errors.append(f"language_configs: folder {configs} does not exist")
     else:
@@ -369,6 +372,9 @@ def write_manifest(config: dict, config_path: str, action: str) -> str:
         "versions": _versions(),
         "models": {"glotlid": {"path": model, "bytes": os.path.getsize(model) if os.path.isfile(model) else None}},
         "language_configs_sha256": _folder_hash(config["language_configs"]),
+        "language_overrides_sha256": _folder_hash(config["language_overrides"])
+        if config.get("language_overrides")
+        else None,
         "input": {"folder": folder, "glob": glob, "files": len(files), "bytes": sum(sizes)},
     }
     path = os.path.join(logs, "manifests", f"{now:%Y%m%dT%H%M%SZ}_{action}.json")
@@ -563,6 +569,16 @@ def build_report(config: dict, command: str) -> tuple[str, dict]:
         if has_dedup:
             cells += [*[str(row[r] or 0) for r in DEDUP_REASONS], str(row["output"] or 0)]
         lines.append("| " + " | ".join(cells) + " |")
+    renamed = {  # language_aliases: pages GlotLID labelled e.g. anp_Deva, filtered as Hindi
+        key[len("renamed_") :]: int(value)
+        for step in steps
+        for key, value in step["counts"].items()
+        if key.startswith("renamed_")
+    }
+    if renamed:
+        aliases = config.get("language_aliases") or {}
+        lines += ["", "Counted above under another language (language_aliases), pages per GlotLID label:", ""]
+        lines += [f"- {label} -> {aliases.get(label, '?')}: {n}" for label, n in sorted(renamed.items())]
 
     if unfinished:
         lines += ["", "## Unfinished tasks", ""]

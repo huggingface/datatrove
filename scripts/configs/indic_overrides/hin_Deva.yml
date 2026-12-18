@@ -1,0 +1,7 @@
+# Indic override of the FineWeb-2 values (../fineweb2_languages): only these keys change.
+# Measured on a Common Crawl sample (CC-MAIN-2024-51, max 5 pages per site), see README.md in this folder.
+# the alpha rule counted punctuation (। , . - : |) as words without letters, and dropped good news and articles
+alpha_ignore_punctuation: true
+# good Hindi news scored 0.5-0.69: GlotLID splits its score between Hindi and close languages (Angika, Awadhi).
+# Below 0.5 almost no page passes the other rules anyway. FineWeb-2: 0.692
+language_score: 0.5

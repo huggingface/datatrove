@@ -1,3 +1,4 @@
+from .adult_filter import AdultContentFilter
 from .c4_filters import C4BadWordsFilter, C4ParagraphFilter, C4QualityFilter
 from .fasttext_filter import FastTextClassifierFilter
 from .fineweb_quality_filter import FineWebQualityFilter

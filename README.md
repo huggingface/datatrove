@@ -610,7 +610,9 @@ From web crawl to `.bin/.idx`, for many languages, in two runs (each one command
 1. **Run 1, processing**: [filter_nl_multilingual.py](scripts/nl_filter/filter_nl_multilingual.py) with
    [filter_nl_multilingual.yaml](scripts/configs/filter_nl_multilingual.yaml) reads `<root>/raw/<SOURCE>/`:
    WARC -> URL filter -> text (Trafilatura) -> language (GlotLID) -> the
-   [FineWeb-2](https://github.com/huggingface/fineweb-2) filters of each language (English: FineWeb) -> dedup per
+   [FineWeb-2](https://github.com/huggingface/fineweb-2) filters of each language (English: FineWeb), with tuned
+   Indic values ([indic_overrides](scripts/configs/indic_overrides/README.md)), an adult filter and a script check
+   -> dedup per
    language: same URL (longest page kept), same text, near-duplicates (MinHash) -> PII ->
    `doc_extractor/<SOURCE>/<language>/<run_name>/*.parquet` (`text`, `id`, `metadata`).
    `input.type: non_web` reads jsonl/parquet that already holds plain text and skips the URL filter and
@@ -649,7 +651,8 @@ How the EKA pipeline drawing maps to the code:
 |---|---|---|
 | 1 Filtering | WARC input, URL filter, Trafilatura, language filter | done |
 | 1 Filtering | type selector (web / non-web) | done (`input.type`) |
-| 1 Filtering | Gopher repetition, Gopher quality, FineWeb quality | done, FineWeb-2 thresholds per language |
+| 1 Filtering | Gopher repetition, Gopher quality, FineWeb quality | done, FineWeb-2 thresholds per language, Indic values tuned on Common Crawl pages (`language_overrides`) |
+| 1 Filtering | adult content, wrong script (not in the drawing) | done (`adult_filter`, `min_script_share`) |
 | 1 Filtering | C4 quality | English only (as FineWeb-2) |
 | 2 Preprocessing | stage 1 URL dedup, stage 2 exact dedup | done, across batches (`dedup.url`, `dedup.exact`) |
 | 2 Preprocessing | stages 3-6 signatures, buckets, clusters, MinHash filter | done, across batches |
