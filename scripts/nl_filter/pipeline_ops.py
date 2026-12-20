@@ -237,6 +237,14 @@ def preflight(config: dict, check_slurm: bool = True) -> tuple[list[str], list[s
 
     # languages
     configs = config["language_configs"]
+    decont = config.get("decontamination") or {}
+    if decont.get("enabled"):
+        index = os.path.join(decont.get("index") or "", "index.json")
+        if not os.path.isfile(index):
+            errors.append(
+                f"decontamination: no index at {decont.get('index')}. Build it once: python "
+                "scripts/nl_filter/build_decontam_index.py --config <yaml> --workers 32 (or decontamination.enabled: false)"
+            )
     overrides = config.get("language_overrides")
     if overrides and not os.path.isdir(overrides):
         errors.append(f"language_overrides: folder {overrides} does not exist")
@@ -334,6 +342,29 @@ def _folder_hash(folder: str) -> str:
     return digest.hexdigest()
 
 
+def _decontam_manifest(config: dict) -> dict | None:
+    """Which benchmark index the batch used: its settings, size, benchmarks and a hash of its files."""
+    decont = config.get("decontamination") or {}
+    index = decont.get("index")
+    if not decont.get("enabled") or not index or not os.path.isfile(os.path.join(index, "index.json")):
+        return None
+    with open(os.path.join(index, "index.json")) as f:
+        info = json.load(f)
+    digest = hashlib.sha256()
+    for name in ("index.json", "hashes.npy", "benchmarks.npy"):
+        digest.update(str(os.path.getsize(os.path.join(index, name))).encode())
+    with open(os.path.join(index, "index.json"), "rb") as f:
+        digest.update(f.read())
+    return {
+        "index": index,
+        "fingerprint": digest.hexdigest(),
+        "ngram_size": info["ngram_size"],
+        "ngrams": info["ngrams"],
+        "benchmarks": len(info["benchmarks"]),
+        "max_removed_ratio": decont.get("max_removed_ratio", 0.5),
+    }
+
+
 def write_manifest(config: dict, config_path: str, action: str) -> str:
     """Saves what this submit used: config, code version, package versions, models and input files.
 
@@ -375,6 +406,7 @@ def write_manifest(config: dict, config_path: str, action: str) -> str:
         "language_overrides_sha256": _folder_hash(config["language_overrides"])
         if config.get("language_overrides")
         else None,
+        "decontamination": _decontam_manifest(config),
         "input": {"folder": folder, "glob": glob, "files": len(files), "bytes": sum(sizes)},
     }
     path = os.path.join(logs, "manifests", f"{now:%Y%m%dT%H%M%SZ}_{action}.json")
@@ -459,6 +491,8 @@ def _parquet_rows(folder: str) -> int:
 
 
 DEDUP_REASONS = ("url_dedup", "exact_dedup", "near_dedup")  # removed/<SOURCE>/<run>/<reason>/<language>/
+# after dedup: pages with benchmark text (cut or dropped), removed/<SOURCE>/<run>/decontam/<language>/
+POST_REASONS = (*DEDUP_REASONS, "decontam")
 
 
 def language_table(config: dict, filter_steps: list[dict]) -> list[dict]:
@@ -473,7 +507,7 @@ def language_table(config: dict, filter_steps: list[dict]) -> list[dict]:
     if os.path.isdir(paths["removed"]):
         for reason in sorted(os.listdir(paths["removed"])):
             folder = os.path.join(paths["removed"], reason)
-            if reason in ("url", *DEDUP_REASONS) or not os.path.isdir(folder):
+            if reason in ("url", *POST_REASONS) or not os.path.isdir(folder):
                 continue
             for lang in os.listdir(folder):
                 dropped.setdefault(lang, {})[reason] = _jsonl_lines(os.path.join(folder, lang))
@@ -483,7 +517,7 @@ def language_table(config: dict, filter_steps: list[dict]) -> list[dict]:
         deduplicated = os.path.isdir(os.path.join(paths["logs"], "dedup", lang, "minhash_4_filter", "completions"))
         row = {"language": lang, "kept": kept.get(lang, 0), "dropped": dropped.get(lang, {})}
         # None: this language was not deduplicated (yet); 0 after dedup when nothing was removed or is left
-        for reason in DEDUP_REASONS:
+        for reason in POST_REASONS:
             folder = os.path.join(paths["removed"], reason, lang)
             row[reason] = _jsonl_lines(folder) if os.path.isdir(folder) else (0 if deduplicated else None)
         row["output"] = _parquet_rows(output) if os.path.isdir(output) else (0 if deduplicated else None)
@@ -562,12 +596,12 @@ def build_report(config: dict, command: str) -> tuple[str, dict]:
 
     header = ["language", "kept by filters", *[f"dropped: {r}" for r in reasons]]
     if has_dedup:
-        header += ["same URL", "same text", "near-duplicate", "final"]
+        header += ["same URL", "same text", "near-duplicate", "benchmark text (cut or dropped)", "final"]
     lines += ["", "## Per language", "", "| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
     for row in rows:
         cells = [row["language"], str(row["kept"]), *[str(row["dropped"].get(r, 0)) for r in reasons]]
         if has_dedup:
-            cells += [*[str(row[r] or 0) for r in DEDUP_REASONS], str(row["output"] or 0)]
+            cells += [*[str(row[r] or 0) for r in POST_REASONS], str(row["output"] or 0)]
         lines.append("| " + " | ".join(cells) + " |")
     renamed = {  # language_aliases: pages GlotLID labelled e.g. anp_Deva, filtered as Hindi
         key[len("renamed_") :]: int(value)
@@ -610,6 +644,7 @@ def build_report(config: dict, command: str) -> tuple[str, dict]:
         "languages_kept": sum(1 for row in rows if row["kept"]),
         **{f"{r}_removed": sum(row[r] or 0 for row in rows) for r in DEDUP_REASONS},
         "dedup_removed": sum(row[r] or 0 for row in rows for r in DEDUP_REASONS),
+        "decontam_pages": sum(row["decontam"] or 0 for row in rows),
         "final": sum(row["output"] or 0 for row in rows) if has_dedup else None,
     }
     lines += ["", "## Summary", "", "```", json.dumps(summary, indent=2), "```", ""]

@@ -8,6 +8,7 @@ import unittest
 import yaml
 
 from datatrove.data import Document
+from datatrove.pipeline.decont import BenchmarkDecontamination
 from datatrove.pipeline.dedup import (
     ExactDedupBuildIndex,
     ExactDedupFilter,
@@ -157,10 +158,19 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
         self.assertEqual(executor.pipeline[-1].output_folder.path, "/out/filtered/cc/b1")  # dedup writes the output
         self.assertEqual(executor.logging_dir.path, "/out/logs/cc/b1/filter")
         self.assertEqual(executor.job_name, "nl_filter_multilingual_cc_b1")
-        # no dedup: the filter job masks PII and writes the output
+        # no dedup: the filter job removes benchmark text, masks PII and writes the output
         self.config["dedup"]["enabled"] = False
         steps = self.script.build_executor(self.config).pipeline
-        self.assertEqual([type(step) for step in steps[6:9]], [PIIFormatter, PhoneFormatter, SymbolLinesFormatter])
+        self.assertEqual(
+            [type(step) for step in steps[6:10]],
+            [BenchmarkDecontamination, PIIFormatter, PhoneFormatter, SymbolLinesFormatter],
+        )
+        self.assertEqual(steps[6].removed_writer.output_folder.path, "/out/removed/cc/b1/decontam")
+        self.assertEqual(steps[6].index_folder, self.config["decontamination"]["index"])
+        self.config["decontamination"]["enabled"] = False
+        self.assertNotIn(
+            BenchmarkDecontamination, [type(step) for step in self.script.build_executor(self.config).pipeline]
+        )
         self.config["pii"] = {"phones": False}
         self.assertNotIn(PhoneFormatter, [type(step) for step in self.script.build_executor(self.config).pipeline])
         writer = self.script.build_executor(self.config).pipeline[-1]
@@ -238,6 +248,7 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
                 ExactDedupFilter,
                 ExactDedupFilter,
                 MinhashDedupFilter,
+                BenchmarkDecontamination,  # benchmark text out, before PII masking
                 PIIFormatter,
                 PhoneFormatter,
                 ParquetWriter,

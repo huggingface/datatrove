@@ -85,6 +85,25 @@ pii:
   # number written with a + country code): +91 98765 43210 -> +91 00000 00000
   phones: true
 
+decontamination:
+  # remove benchmark text (test questions, answers, passages) from the final pages, before pii removal.
+  # false = off
+  enabled: true
+  # the benchmark n-gram index. Build it once (and again when the benchmarks change):
+  #   python scripts/nl_filter/build_decontam_index.py --config <this yaml> --workers 32
+  index: /projects/data/home_backup2/sandipan/Data_Processing/decontam_index
+  # benchmark folders (eval splits only). name_by: file = one benchmark per file, folder = per first sub-folder
+  benchmarks:
+    - {path: /projects/data/teams/data_team/nemo-eval/benchmark_data/decontamination_metadata, name_by: file}
+    - {path: /projects/data/home_backup2/sandipan/Data_Processing/benchmarks_indic, name_by: folder}
+    - {path: /projects/data/home_backup2/sandipan/Data_Processing/benchmarks_extra, name_by: folder}
+  # words per n-gram: a 13-word match is a copy, not chance
+  ngram_size: 13
+  # n-grams found more than this many times in the benchmarks (templates, boilerplate) are left out of the index
+  max_count: 1000
+  # drop the whole page when more than this share of its text is benchmark text; below it, only that text is cut
+  max_removed_ratio: 0.5
+
 dedup:
   # false = no dedup: the filter job writes straight to doc_extractor/ (and masks PII itself)
   enabled: true

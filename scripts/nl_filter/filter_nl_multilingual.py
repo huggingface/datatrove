@@ -51,6 +51,7 @@ import yaml
 from loguru import logger
 
 from datatrove.executor.slurm import SlurmPipelineExecutor
+from datatrove.pipeline.decont import BenchmarkDecontamination
 from datatrove.pipeline.dedup import (
     ExactDedupBuildIndex,
     ExactDedupConfig,
@@ -142,6 +143,25 @@ def pii_steps(config: dict) -> list:
     return [PIIFormatter(), *([PhoneFormatter()] if config.get("pii", {}).get("phones", True) else [])]
 
 
+def decontam_enabled(config: dict) -> bool:
+    return bool((config.get("decontamination") or {}).get("enabled"))
+
+
+def decontam_steps(config: dict, removed_folder: str, removed_name: str) -> list:
+    """Benchmark decontamination (decontamination: in the yaml): cuts benchmark text out of the final pages, drops
+    pages that are mostly benchmark text. What was removed goes to removed_folder. Runs before pii removal."""
+    if not decontam_enabled(config):
+        return []
+    decont = config["decontamination"]
+    return [
+        BenchmarkDecontamination(
+            decont["index"],
+            max_removed_ratio=decont.get("max_removed_ratio", 0.5),
+            removed_writer=JsonlWriter(removed_folder, output_filename=removed_name, compression=None),
+        )
+    ]
+
+
 def job_python(config: dict) -> str:
     """The python of the venv the jobs activate (for the launch and finish jobs)."""
     venv = config["slurm"].get("venv_path")
@@ -213,7 +233,14 @@ def build_executor(config: dict) -> SlurmPipelineExecutor:
             ),
             FTFYFormatter(),  # fix encoding issues. Important in a multilingual setting
             # with dedup, pii removal runs after it (on the final pages): see build_dedup_executors
-            *([] if dedup_enabled(config) else pii_steps(config)),
+            *(
+                []
+                if dedup_enabled(config)
+                else [
+                    *decontam_steps(config, f"{removed}/decontam", "${language}_${language_script}/${rank}.jsonl"),
+                    *pii_steps(config),
+                ]
+            ),
             SymbolLinesFormatter(symbols_to_remove=["|"], replace_char="\n"),  # fix trafilatura table artifacts
             ParquetWriter(kept, output_filename=kept_name),  # one folder per language
         ],
@@ -234,7 +261,8 @@ def build_dedup_executors(
     Jobs, each waits for the one before it (logs in logs/<SOURCE>/<run>/dedup/<language>/<job>/):
         url_1_signatures, url_2_find       same URL (web only), the longest page is kept
         exact_1_signatures, exact_2_find   same text
-        minhash_1_signatures .. minhash_4_filter   near-duplicates (FineWeb-2), then pii removal, then the output
+        minhash_1_signatures .. minhash_4_filter   near-duplicates (FineWeb-2), then benchmark decontamination, then
+                                           pii removal, then the output
         index                              (incremental) adds this batch to url_index/ and exact_index/
     The jobs that read the pages all read filtered/<language>/ with the same number of tasks, and drop the
     duplicates found so far again (cheap: only ids are loaded), so a task's documents are numbered the same way in
@@ -390,6 +418,7 @@ def build_dedup_executors(
                     f"{removed}/near_dedup/{language}", output_filename="${rank}.jsonl", compression=None
                 ),
             ),
+            *decontam_steps(config, f"{removed}/decontam/{language}", "${rank}.jsonl"),
             *pii_steps(config),
             ParquetWriter(f"{paths['output']}/{language}/{run}"),
         ],

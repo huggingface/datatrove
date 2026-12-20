@@ -44,6 +44,7 @@ class OpsTestCase(unittest.TestCase):
         self.config["input"] = {"root": f"{self.tmp}/root", "source": "cc", "type": "web", "limit": -1}
         self.config.update(output=f"{self.tmp}/out", run_name="b1", language_configs=os.path.abspath(CONFIGS))
         self.config["language_overrides"] = os.path.abspath(os.path.join(CONFIGS, "../indic_overrides"))
+        self.config["decontamination"]["enabled"] = False  # no benchmark index in tests unless a test builds one
         self.config["slurm"].update(tasks=2, venv_path=f"{venv}/activate", sbatch_args={})
         # no Slurm commands in tests unless a test says otherwise
         patcher = mock.patch.object(self.ops, "_sinfo", return_value=None)
@@ -52,6 +53,15 @@ class OpsTestCase(unittest.TestCase):
 
 
 class TestPreflight(OpsTestCase):
+    def test_decontamination_needs_an_index(self):
+        self.config["decontamination"].update(enabled=True, index=f"{self.tmp}/no_index")
+        errors, _, _ = self.ops.preflight(self.config)
+        self.assertTrue(any("build_decontam_index.py" in e for e in errors), errors)
+        os.makedirs(f"{self.tmp}/no_index")
+        with open(f"{self.tmp}/no_index/index.json", "w") as f:
+            f.write("{}")
+        self.assertEqual(self.ops.preflight(self.config)[0], [])
+
     def test_good_config(self):
         errors, warnings, notes = self.ops.preflight(self.config)
         self.assertEqual(errors, [])
@@ -185,7 +195,7 @@ class TestReport(OpsTestCase):
         self.assertIn("| language | kept by filters | dropped: gopher_qual | dropped: gopher_rep | same URL |", report)
         self.assertIn("ERROR boom: out of memory", report)
         self.assertIn("python run.py --config x.yaml", report)  # retry command
-        self.assertIn("| hin_Deva | 3 | 2 | 0 | 2 | 0 | 1 | 2 |", report)
+        self.assertIn("| hin_Deva | 3 | 2 | 0 | 2 | 0 | 1 | 0 | 2 |", report)
         self.assertIn("| tam_Taml | 0 | 0 | 3 | 0 | 0 | 0 | 0 |", report)
         self.assertEqual(summary["status"], "incomplete")
         self.assertEqual((summary["pages_read"], summary["kept_by_filters"], summary["final"]), (10, 3, 2))
@@ -212,7 +222,7 @@ class TestReport(OpsTestCase):
         self.make_batch()
         shutil.rmtree(f"{self.tmp}/out/doc_extractor/cc/hin_Deva/b1")
         report, summary = self.ops.build_report(self.config, "cmd")
-        self.assertIn("| hin_Deva | 3 | 2 | 0 | 2 | 0 | 1 | 0 |", report)
+        self.assertIn("| hin_Deva | 3 | 2 | 0 | 2 | 0 | 1 | 0 | 0 |", report)
         self.assertEqual(summary["final"], 0)
 
     def test_history_keeps_one_line_per_batch(self):
