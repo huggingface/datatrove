@@ -53,14 +53,37 @@ class OpsTestCase(unittest.TestCase):
 
 
 class TestPreflight(OpsTestCase):
-    def test_decontamination_needs_an_index(self):
-        self.config["decontamination"].update(enabled=True, index=f"{self.tmp}/no_index")
+    def test_decontamination_index(self):
+        bench = f"{self.tmp}/bench"
+        self.config["decontamination"].update(
+            enabled=True, index=f"{self.tmp}/index", benchmarks=[{"path": bench, "name_by": "folder"}]
+        )
+        # no benchmark folder: refused, with how to get the benchmarks
         errors, _, _ = self.ops.preflight(self.config)
-        self.assertTrue(any("build_decontam_index.py" in e for e in errors), errors)
-        os.makedirs(f"{self.tmp}/no_index")
-        with open(f"{self.tmp}/no_index/index.json", "w") as f:
-            f.write("{}")
-        self.assertEqual(self.ops.preflight(self.config)[0], [])
+        self.assertTrue(any("download" in e for e in errors), errors)
+        # benchmarks there, no index: not an error, a job builds it
+        os.makedirs(f"{bench}/QA")
+        with open(f"{bench}/QA/test.jsonl", "w") as f:
+            f.write(
+                json.dumps({"question": "one two three four five six seven eight nine ten eleven twelve x"}) + "\n"
+            )
+        errors, _, notes = self.ops.preflight(self.config)
+        self.assertEqual(errors, [])
+        self.assertTrue(any("missing" in n and "builds it" in n for n in notes), notes)
+        self.assertEqual(self.ops.decontam_index_status(self.config)[0], "missing")
+        from datatrove.pipeline.decont import rebuild_index
+
+        rebuild_index(self.config["decontamination"]["benchmarks"], f"{self.tmp}/index")
+        self.assertEqual(self.ops.decontam_index_status(self.config)[0], "ok")
+        self.assertTrue(any("up to date" in n for n in self.ops.preflight(self.config)[2]))
+        # older configs with only the index: used as it is, with a warning
+        del self.config["decontamination"]["benchmarks"]
+        errors, warnings, _ = self.ops.preflight(self.config)
+        self.assertEqual(errors, [])
+        self.assertTrue(any("no benchmarks listed" in w for w in warnings), warnings)
+        self.assertEqual(self.ops.decontam_index_status(self.config)[0], "ok")
+        self.config["decontamination"]["index"] = f"{self.tmp}/none"
+        self.assertTrue(any("no index" in e for e in self.ops.preflight(self.config)[0]))
 
     def test_good_config(self):
         errors, warnings, notes = self.ops.preflight(self.config)

@@ -94,9 +94,18 @@ decontamination:
   # remove benchmark text (test questions, answers, passages) from the final pages, before pii removal.
   # false = off
   enabled: true
-  # the benchmark n-gram index. Build it once (and again when the benchmarks change):
-  #   python scripts/nl_filter/build_decontam_index.py --config <this yaml> --workers 32
+  # the benchmark n-gram index. Nothing to do by hand: before a batch is submitted the index is checked, and if
+  # it is missing or out of date (benchmark files added, removed or changed) a Slurm job builds it first; the
+  # filter job waits for it. The old one is kept as <index>.previous. By hand / only the status:
+  #   python scripts/nl_filter/build_decontam_index.py --config <this yaml> [--status]
   index: /projects/data/home_backup2/sandipan/Data_Processing/decontam_index
+  # resources of that index job (about 6 minutes with 96 CPUs and 40 GB for ~1,500 benchmarks)
+  build: {cpus: 32, time: "04:00:00"}
+  # true: download the benchmarks of scripts/configs/decontam_benchmarks.yaml that are not there yet (on the
+  # login node, before submitting) into the benchmarks_indic / benchmarks_extra folders below. For a new setup;
+  # gated ones need their terms accepted on huggingface.co and a token (HF_TOKEN=... or `hf auth login`).
+  # By hand: python scripts/nl_filter/download_benchmarks.py --out <folder>
+  download: false
   # benchmark folders (eval splits only). name_by: file = one benchmark per file, folder = per first sub-folder
   benchmarks:
     - {path: /projects/data/teams/data_team/nemo-eval/benchmark_data/decontamination_metadata, name_by: file}

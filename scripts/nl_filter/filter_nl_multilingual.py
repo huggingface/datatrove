@@ -19,6 +19,9 @@ and sources never overwrite or skip each other (folders: see scripts/nl_filter/p
    With dedup.incremental every step also matches against all earlier batches (and sources): minhash_index/,
    url_index/, exact_index/                                    -> doc_extractor/<SOURCE>/<language>/<run_name>/
 3. finish job (after all of them): writes the batch report and releases the dedup lock.
+0. decontamination index job, only when needed: before submitting, the benchmark index is checked; if it is
+   missing or out of date (benchmark files added, removed or changed), a one-task job builds it first and the
+   filter job waits for it. decontamination.download: true also downloads the missing benchmarks first.
 
 One command, run on the login node (it only submits Slurm jobs):
     python scripts/nl_filter/filter_nl_multilingual.py --config scripts/configs/filter_nl_multilingual.yaml
@@ -51,7 +54,7 @@ import yaml
 from loguru import logger
 
 from datatrove.executor.slurm import SlurmPipelineExecutor
-from datatrove.pipeline.decont import BenchmarkDecontamination
+from datatrove.pipeline.decont import BenchmarkDecontamination, BuildDecontIndex
 from datatrove.pipeline.dedup import (
     ExactDedupBuildIndex,
     ExactDedupConfig,
@@ -83,6 +86,7 @@ from pipeline_ops import (  # noqa: E402
     batch_paths,
     build_report,
     clean_batch,
+    decontam_index_status,
     index_name,
     input_folder,
     input_glob,
@@ -213,6 +217,64 @@ def decontam_steps(config: dict, removed_folder: str, removed_name: str) -> list
     ]
 
 
+def build_decont_index_executor(config: dict) -> SlurmPipelineExecutor:
+    """A one-task job that (re)builds the decontamination index (decontamination.index) from the benchmark folders.
+    Submitted only when the index is missing or out of date; the filter job (or the dedup jobs) wait for it, so
+    every page is checked against the full, current benchmarks. decontamination.build: {cpus, time}."""
+    paths, slurm, decont = batch_paths(config), config["slurm"], config["decontamination"]
+    build = decont.get("build") or {}
+    cpus = int(build.get("cpus", 32))
+    logs = f"{paths['logs']}/decont_index"
+    done = os.path.join(logs, "completions")
+    if os.path.isdir(done):  # submitted because the index is not up to date: it must run again
+        shutil.rmtree(done)
+    return SlurmPipelineExecutor(
+        job_name=f"{slurm['job_name']}_{source_name(config)}_{run_name(config)}_decont_index",
+        pipeline=[
+            BuildDecontIndex(
+                decont["benchmarks"],
+                decont["index"],
+                n=decont.get("ngram_size", 13),
+                max_count=decont.get("max_count", 1000),
+                workers=cpus,
+            )
+        ],
+        tasks=1,
+        time=build.get("time", "04:00:00"),
+        cpus_per_task=cpus,
+        mem_per_cpu_gb=int(build.get("mem_per_cpu_gb", 4)),  # about 40 GB at most for ~1,500 benchmarks
+        logging_dir=logs,
+        **slurm_args(config),
+    )
+
+
+def download_benchmarks(config: dict) -> list[str]:
+    """decontamination.download: true: downloads the benchmarks of decontamination.download_list (default
+    scripts/configs/decontam_benchmarks.yaml) that are not there yet, into the benchmark folder of their group
+    (the decontamination.benchmarks entry whose folder is named benchmarks_indic / benchmarks_extra). Runs on the
+    login node (the compute nodes may have no internet). Returns the errors."""
+    import download_benchmarks as dl
+
+    decont = config["decontamination"]
+    benchmarks = dl.load_list(decont.get("download_list") or dl.DEFAULT_LIST)
+    targets = {os.path.basename(os.path.normpath(b["path"])): b["path"] for b in decont.get("benchmarks") or []}
+    errors = []
+    for group in sorted({b["group"] for b in benchmarks} - set(targets)):
+        errors.append(
+            f"decontamination.download: no benchmark folder for {group}: add {{path: <folder>/{group}, name_by: folder}}"
+            " to decontamination.benchmarks"
+        )
+    for entry in benchmarks:
+        if entry["group"] not in targets or os.path.isdir(os.path.join(targets[entry["group"]], entry["name"])):
+            continue
+        out = os.path.dirname(os.path.normpath(targets[entry["group"]]))
+        logger.info(f"downloading benchmark {entry['name']} ({entry['repo']})")
+        record = dl.download(entry, out)
+        if "error" in record:
+            errors.append(f"benchmark {entry['name']}: {record['error']}")
+    return errors
+
+
 def job_python(config: dict) -> str:
     """The python of the venv the jobs activate (for the launch and finish jobs)."""
     venv = config["slurm"].get("venv_path")
@@ -244,8 +306,9 @@ def build_reader(config: dict) -> list:
     ]
 
 
-def build_executor(config: dict) -> SlurmPipelineExecutor:
-    """The filter job: pages -> text -> language -> that language's filters -> parquet per language."""
+def build_executor(config: dict, depends: SlurmPipelineExecutor | None = None) -> SlurmPipelineExecutor:
+    """The filter job: pages -> text -> language -> that language's filters -> parquet per language. depends: the
+    decontamination index job, if one runs."""
     paths, run, slurm = batch_paths(config), run_name(config), config["slurm"]
     removed = paths["removed"]
     if dedup_enabled(config):  # filtered/<SOURCE>/<run>/<language>/<rank>.parquet
@@ -294,6 +357,7 @@ def build_executor(config: dict) -> SlurmPipelineExecutor:
         cpus_per_task=slurm["cpus_per_task"],
         mem_per_cpu_gb=slurm["mem_per_cpu_gb"],
         logging_dir=f"{paths['logs']}/filter",  # stats.json: how many documents went in and out of every step
+        depends=depends,
         **slurm_args(config),
     )
 
@@ -523,20 +587,29 @@ def build_finish_executor(config: dict, config_path: str, job_ids: list[str]) ->
 
 
 def build_executors(
-    config: dict, dedup_languages: list[str] | None = None, config_path: str | None = None
+    config: dict,
+    dedup_languages: list[str] | None = None,
+    config_path: str | None = None,
+    build_index: bool = False,
 ) -> list[SlurmPipelineExecutor]:
     """Every Slurm job in the order they run (the finish job is added by main, once the others have job ids).
 
     dedup_languages given: only their dedup jobs (the filter job is done). Otherwise: the filter job, then the dedup
-    jobs of the config languages; with languages: null, the launch job instead (dedup.launcher, needs config_path)."""
+    jobs of the config languages; with languages: null, the launch job instead (dedup.launcher, needs config_path).
+    build_index: first a job that builds the decontamination index; the filter job (or the dedup jobs) wait for it."""
+    index_job = [build_decont_index_executor(config)] if build_index and decontam_enabled(config) else []
+    after = index_job[0] if index_job else None
     if dedup_languages is not None:
-        return [ex for language in dedup_languages for ex in build_dedup_executors(config, language)]
-    executors = [build_executor(config)]
+        return index_job + [
+            ex for language in dedup_languages for ex in build_dedup_executors(config, language, depends=after)
+        ]
+    executors = [*index_job, build_executor(config, depends=after)]
+    filter_job = executors[-1]
     if dedup_enabled(config) and config["languages"]:
         for language in config["languages"]:
-            executors += build_dedup_executors(config, language, depends=executors[0])
+            executors += build_dedup_executors(config, language, depends=filter_job)
     elif dedup_enabled(config) and config["dedup"].get("launcher", True) and config_path:
-        executors.append(build_launch_executor(config, config_path, executors[0]))
+        executors.append(build_launch_executor(config, config_path, filter_job))
     return executors
 
 
@@ -656,6 +729,12 @@ def main() -> None:
         if not cleaned:
             raise SystemExit(1)
         return
+    if decontam_enabled(config) and config["decontamination"].get("download") and not args.launched:
+        errors = download_benchmarks(config)
+        for error in errors:
+            logger.error(error)
+        if errors:
+            raise SystemExit("not submitted: benchmarks could not be downloaded (see above)")
     if not check(config, check_slurm=not args.launched):
         raise SystemExit("not submitted: fix the errors above")
     if args.check:
@@ -686,9 +765,12 @@ def main() -> None:
         if low:
             config["slurm"]["avoid_nodes"] = [*(config["slurm"].get("avoid_nodes") or []), *low]
             logger.info(f"not running on {len(low)} nodes with too little free memory: {','.join(low)}")
+    # the decontamination index: built (in a Slurm job, before the filter job) if missing or out of date. Not from
+    # the launch job: the index was checked when the batch was submitted
+    build_index = decontam_enabled(config) and not args.launched and decontam_index_status(config)[0] != "ok"
     manifest = write_manifest(config, args.config, "dedup" if dedup_languages is not None else "filter")
     logger.info(f"manifest: {manifest}")
-    executors = build_executors(config, dedup_languages, args.config)
+    executors = build_executors(config, dedup_languages, args.config, build_index=build_index)
     add_placeholders(executors)
     for executor in executors:  # each one first submits the job it waits for; a submitted job has a job_id
         if executor.job_id is None:
@@ -696,10 +778,11 @@ def main() -> None:
     launching = any(executor.job_name.endswith("_launch") for executor in executors)
     if not launching:  # the launch job submits the finish job itself, with the dedup jobs
         # the finish job waits for the last job of every chain (skipped jobs, already done, have job_id -1)
+        chains = [executor for executor in executors if not executor.job_name.endswith("_decont_index")]
         last = [
             executor
-            for executor in executors
-            if executor.job_name.endswith(("_mh4", "_index")) or (len(executors) == 1 and dedup_languages is None)
+            for executor in chains
+            if executor.job_name.endswith(("_mh4", "_index")) or (len(chains) == 1 and dedup_languages is None)
         ]
         ids = [str(executor.job_id) for executor in last if executor.job_id not in (None, -1)]
         executors.append(build_finish_executor(config, args.config, ids))

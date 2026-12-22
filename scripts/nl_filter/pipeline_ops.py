@@ -237,6 +237,19 @@ def glotlid_path() -> str:
     return os.path.join(cached_assets_path("datatrove", "lid", "glotlid"), GLOTLID_FILE)
 
 
+def decontam_index_status(config: dict) -> tuple[str, str]:
+    """("ok" | "missing" | "stale", reason) of the decontamination index of the config. FileNotFoundError if a
+    benchmark folder does not exist."""
+    from datatrove.pipeline.decont.benchmark_decont import index_status
+
+    decont = config["decontamination"]
+    if not decont.get("benchmarks"):  # older configs: only the index, used as it is
+        return "ok", "no benchmarks listed: the index is used as it is"
+    return index_status(
+        decont["benchmarks"], decont["index"], decont.get("ngram_size", 13), decont.get("max_count", 1000)
+    )
+
+
 def preflight(config: dict, check_slurm: bool = True) -> tuple[list[str], list[str], list[str]]:
     """Checks the config and the cluster before any job is submitted.
 
@@ -270,12 +283,35 @@ def preflight(config: dict, check_slurm: bool = True) -> tuple[list[str], list[s
     configs = config["language_configs"]
     decont = config.get("decontamination") or {}
     if decont.get("enabled"):
-        index = os.path.join(decont.get("index") or "", "index.json")
-        if not os.path.isfile(index):
-            errors.append(
-                f"decontamination: no index at {decont.get('index')}. Build it once: python "
-                "scripts/nl_filter/build_decontam_index.py --config <yaml> --workers 32 (or decontamination.enabled: false)"
-            )
+        if not decont.get("index"):
+            errors.append("decontamination: needs index (and benchmarks), or decontamination.enabled: false")
+        elif not decont.get("benchmarks"):  # older configs: only the index; whether it is up to date is unknown
+            if not os.path.isfile(os.path.join(decont["index"], "index.json")):
+                errors.append(
+                    f"decontamination: no index at {decont['index']}, and no benchmarks to build it from: add"
+                    " decontamination.benchmarks (see scripts/configs/filter_nl_multilingual.yaml)"
+                )
+            else:
+                warnings.append(
+                    f"decontamination: no benchmarks listed: using {decont['index']} as it is (cannot check it is up"
+                    " to date). Add decontamination.benchmarks to keep it current"
+                )
+        else:
+            try:
+                status, reason = decontam_index_status(config)
+            except FileNotFoundError as e:
+                errors.append(
+                    f"decontamination: {e}. Download the benchmarks (decontamination.download: true, or "
+                    "scripts/nl_filter/download_benchmarks.py), or decontamination.enabled: false"
+                )
+            else:
+                if status == "ok":
+                    notes.append(f"decontamination index {decont['index']}: {reason}")
+                else:
+                    notes.append(
+                        f"decontamination index {decont['index']}: {status} ({reason}): a Slurm job builds it"
+                        " before the filter job starts"
+                    )
     overrides = config.get("language_overrides")
     if overrides and not os.path.isdir(overrides):
         errors.append(f"language_overrides: folder {overrides} does not exist")

@@ -4,6 +4,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -284,6 +285,47 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
         only = self.script.build_executors(self.config, dedup_languages=["tel_Telu"])
         self.assertEqual(only[0].job_name, "nl_filter_multilingual_cc_b1_tel_Telu_url1")
         self.assertIsNone(only[0].depends)
+
+    def test_decont_index_job(self):
+        """Index missing or out of date: a job builds it first, and the filter job (or the dedup jobs) wait for it."""
+        from datatrove.pipeline.decont import BuildDecontIndex
+
+        self.config["languages"] = ["hin_Deva"]
+        self.config["decontamination"]["enabled"] = True
+        executors = self.script.build_executors(self.config, build_index=True)
+        index_job, filter_job = executors[0], executors[1]
+        self.assertEqual(index_job.job_name, "nl_filter_multilingual_cc_b1_decont_index")
+        self.assertIsInstance(index_job.pipeline[0], BuildDecontIndex)
+        self.assertEqual(index_job.world_size, 1)
+        self.assertEqual(index_job.pipeline[0].index_folder, self.config["decontamination"]["index"])
+        self.assertIs(filter_job.depends, index_job)
+        self.assertIs(executors[2].depends, filter_job)  # the dedup jobs still wait for the filter job
+        only = self.script.build_executors(self.config, dedup_languages=["hin_Deva"], build_index=True)
+        self.assertIs(only[1].depends, only[0])
+        # up to date, or decontamination off: no index job
+        self.assertIsNone(self.script.build_executors(self.config)[0].depends)
+        self.config["decontamination"]["enabled"] = False
+        self.assertNotIn("decont_index", self.script.build_executors(self.config, build_index=True)[0].job_name)
+
+    def test_download_benchmarks(self):
+        """decontamination.download: true gets the benchmarks that are not there yet, into the folder of their group."""
+        import download_benchmarks as dl
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        os.makedirs(f"{tmp}/benchmarks_indic/MILU")  # already there: not downloaded again
+        self.config["decontamination"]["benchmarks"] = [{"path": f"{tmp}/benchmarks_indic/", "name_by": "folder"}]
+        got = []
+        with mock.patch.object(dl, "download", side_effect=lambda entry, out: got.append((entry["name"], out)) or {}):
+            errors = self.script.download_benchmarks(self.config)
+        names = {name for name, _ in got}
+        self.assertIn("IndicQA", names)
+        self.assertNotIn("MILU", names)
+        self.assertNotIn("SQuAD", names)  # benchmarks_extra has no folder in the config: an error says so
+        self.assertEqual({out for _, out in got}, {tmp})
+        self.assertTrue(any("benchmarks_extra" in e for e in errors), errors)
+        with mock.patch.object(dl, "download", return_value={"error": "gated"}):
+            self.assertTrue(any("gated" in e for e in self.script.download_benchmarks(self.config)))
 
     def test_dedup_options(self):
         self.config["languages"] = ["hin_Deva"]

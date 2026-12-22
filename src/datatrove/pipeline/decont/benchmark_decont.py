@@ -18,6 +18,7 @@ import os
 import re
 import unicodedata
 from collections.abc import Iterable, Iterator
+from datetime import datetime, timezone
 
 import numpy as np
 
@@ -106,11 +107,19 @@ def _json_records(raw: str) -> Iterator:
 
 
 def benchmark_records(path: str) -> Iterator:
-    """The records (rows) of one benchmark file: parquet, json, jsonl or a zip of those."""
+    """The records (rows) of one benchmark file: parquet, arrow (datasets save_to_disk), json, jsonl or a zip of those."""
     if path.endswith(".parquet"):
         import pyarrow.parquet as pq
 
         table = pq.read_table(path)
+        yield from table.to_pylist()
+    elif path.endswith(".arrow"):
+        import pyarrow.ipc as ipc
+
+        try:  # datasets writes the arrow stream format; plain arrow files use the file format
+            table = ipc.open_stream(path).read_all()
+        except Exception:
+            table = ipc.open_file(path).read_all()
         yield from table.to_pylist()
     elif path.endswith((".json", ".jsonl")):
         with open(path, encoding="utf-8") as f:
@@ -149,6 +158,72 @@ def file_hashes(path: str, n: int) -> tuple[np.ndarray, int]:
         if found:
             parts.append(np.unique(np.concatenate(found)))
     return (np.concatenate(parts) if parts else np.zeros(0, dtype=np.uint64)), records
+
+
+BENCHMARK_SUFFIXES = (".parquet", ".arrow", ".json", ".jsonl", ".zip")
+
+
+def benchmark_files(benchmarks: list[dict]) -> list[tuple[str, str]]:
+    """(benchmark name, path) of every benchmark file of the benchmark folders.
+
+    Args:
+        benchmarks: [{path: folder, name_by: file | folder}]. name_by file: one benchmark per file (e.g. the eval
+            team's lm-eval folder); folder: one per first sub-folder (e.g. benchmarks_indic/MILU/...)
+    """
+    files = []
+    for entry in benchmarks:
+        root, by = entry["path"], entry.get("name_by", "folder")
+        if not os.path.isdir(root):
+            raise FileNotFoundError(f"benchmark folder {root} does not exist")
+        for folder, dirs, names in os.walk(root):
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))  # skip .cache of hf downloads
+            for name in sorted(names):
+                if not name.endswith(BENCHMARK_SUFFIXES):
+                    continue
+                path = os.path.join(folder, name)
+                rel = os.path.relpath(path, root)
+                benchmark = os.path.splitext(name)[0] if by == "file" else rel.split(os.sep)[0]
+                files.append((benchmark, path))
+    return files
+
+
+def sources_fingerprint(files: list[tuple[str, str]], n: int, max_count: int) -> str:
+    """Hash of what an index is built from: the settings, and every benchmark file (name, path, size, time)."""
+    import hashlib
+
+    digest = hashlib.sha256(f"{TOKENIZER_VERSION}|{n}|{max_count}".encode())
+    for name, path in sorted(files):
+        stat = os.stat(path)
+        digest.update(f"|{name}|{path}|{stat.st_size}|{stat.st_mtime_ns}".encode())
+    return digest.hexdigest()
+
+
+def index_status(benchmarks: list[dict], index_folder: str, n: int = 13, max_count: int = 1000) -> tuple[str, str]:
+    """Whether the index matches its benchmark folders: ("ok" | "missing" | "stale", reason).
+
+    stale: the settings changed, or a benchmark file was added, removed or changed since it was built. An index
+    built before fingerprints were recorded is stale when its benchmark names differ from the folders'."""
+    files = benchmark_files(benchmarks)  # FileNotFoundError if a benchmark folder is missing
+    info_path = os.path.join(index_folder, "index.json")
+    if not os.path.isfile(info_path):
+        return "missing", f"no index at {index_folder}"
+    with open(info_path) as f:
+        info = json.load(f)
+    if (info.get("tokenizer_version"), info.get("ngram_size"), info.get("max_count")) != (
+        TOKENIZER_VERSION,
+        n,
+        max_count,
+    ):
+        return "stale", "built with other settings (ngram_size, max_count or tokenizer version)"
+    if info.get("sources_fingerprint"):
+        if info["sources_fingerprint"] != sources_fingerprint(files, n, max_count):
+            return "stale", "benchmark files were added, removed or changed since it was built"
+        return "ok", "up to date"
+    names, built = {name for name, _ in files}, set(info.get("benchmarks") or [])
+    if names != built:
+        new, gone = sorted(names - built), sorted(built - names)
+        return "stale", f"benchmarks not in it: {new[:5]}{'...' if len(new) > 5 else ''}; gone: {gone[:5]}"
+    return "ok", "up to date (built before fingerprints were recorded)"
 
 
 def build_index(
@@ -204,6 +279,9 @@ def build_index(
         "ngrams": int(keep.sum()),
         "ngrams_left_out": int((~keep).sum()),
         "benchmarks": names,
+        "sources_fingerprint": sources_fingerprint(files, n, max_count),
+        "files": len(files),
+        "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "per_benchmark": per_benchmark,
     }
     with open(os.path.join(output_folder, "index.json"), "w") as f:
@@ -211,7 +289,61 @@ def build_index(
     return info
 
 
+def rebuild_index(
+    benchmarks: list[dict], index_folder: str, n: int = 13, max_count: int = 1000, workers: int = 1
+) -> dict:
+    """Builds the index next to index_folder, then swaps it in: the old one is kept as <index_folder>.previous.
+
+    Jobs that already opened the old index go on reading it; nothing ever sees a half-written index."""
+    import shutil
+
+    files = benchmark_files(benchmarks)
+    if not files:
+        raise FileNotFoundError("no benchmark files in the benchmark folders")
+    parent = os.path.dirname(os.path.abspath(index_folder))
+    base = os.path.basename(os.path.abspath(index_folder))
+    tmp, previous = os.path.join(parent, f".{base}.building-{os.getpid()}"), os.path.join(parent, f"{base}.previous")
+    shutil.rmtree(tmp, ignore_errors=True)
+    info = build_index(files, tmp, n=n, max_count=max_count, workers=workers)
+    if os.path.exists(index_folder):
+        shutil.rmtree(previous, ignore_errors=True)
+        os.rename(index_folder, previous)
+    os.rename(tmp, index_folder)
+    return info
+
+
 # ----------------------------------------------------------------------------------------------------------- step
+
+
+class BuildDecontIndex(PipelineStep):
+    """A pipeline step (one task) that (re)builds the benchmark index with rebuild_index(), if it is not up to date
+    (index_status). The filter pipeline runs it as its first Slurm job when the index is missing or stale."""
+
+    type = "🧼 - DECONT"
+    name = "🏗 build index"
+    _requires_dependencies = ["xxhash"]
+
+    def __init__(
+        self, benchmarks: list[dict], index_folder: str, n: int = 13, max_count: int = 1000, workers: int = 1
+    ):
+        super().__init__()
+        self.benchmarks, self.index_folder = benchmarks, index_folder
+        self.n, self.max_count, self.workers = n, max_count, workers
+
+    def run(self, data: DocumentsPipeline = None, rank: int = 0, world_size: int = 1) -> DocumentsPipeline:
+        from loguru import logger
+
+        status, reason = index_status(self.benchmarks, self.index_folder, self.n, self.max_count)
+        if status == "ok":
+            logger.info(f"{self.index_folder}: {reason}, not built again")
+        else:
+            logger.info(f"{self.index_folder}: {reason}: building it")
+            info = rebuild_index(self.benchmarks, self.index_folder, self.n, self.max_count, self.workers)
+            logger.info(
+                f"index: {info['ngrams']:,} n-grams of {len(info['benchmarks'])} benchmarks ({info['files']} files)"
+            )
+        if data:
+            yield from data
 
 
 def _merge(intervals: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:

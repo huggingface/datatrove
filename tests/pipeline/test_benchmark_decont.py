@@ -10,8 +10,11 @@ import pyarrow.parquet as pq
 from datatrove.data import Document
 from datatrove.pipeline.decont.benchmark_decont import (
     BenchmarkDecontamination,
+    BuildDecontIndex,
     benchmark_records,
     build_index,
+    index_status,
+    rebuild_index,
     text_hashes,
     tokenize,
 )
@@ -145,6 +148,81 @@ class TestDecontamination(unittest.TestCase):
         with zipfile.ZipFile(path, "w") as archive:
             archive.writestr("x/test.json", json.dumps({"data": [{"input": "a"}, {"input": "b"}]}))
         self.assertEqual(len(list(benchmark_records(path))), 2)
+
+    def test_arrow(self):
+        """datasets save_to_disk writes arrow stream files (e.g. IndicMMLU-Pro); plain arrow files are read too."""
+        import pyarrow.ipc as ipc
+
+        table = pa.table({"question": [ENGLISH_Q, "b"]})
+        for name, writer in (("stream", ipc.new_stream), ("file", ipc.new_file)):
+            path = f"{self.tmp.name}/{name}.arrow"
+            with writer(path, table.schema) as w:
+                w.write_table(table)
+            self.assertEqual([r["question"] for r in benchmark_records(path)], [ENGLISH_Q, "b"])
+
+
+class TestIndexStatus(unittest.TestCase):
+    """The pipeline builds the index itself when it is missing or out of date."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.bench = f"{self.tmp.name}/bench"
+        self.index = f"{self.tmp.name}/index"
+        self.benchmarks = [{"path": self.bench, "name_by": "folder"}]
+        self.add("QA", "test.jsonl", ENGLISH_Q)
+
+    def add(self, benchmark, name, text):
+        os.makedirs(f"{self.bench}/{benchmark}", exist_ok=True)
+        with open(f"{self.bench}/{benchmark}/{name}", "w") as f:
+            f.write(json.dumps({"question": text}) + "\n")
+
+    def test_missing_ok_stale(self):
+        self.assertEqual(index_status(self.benchmarks, self.index)[0], "missing")
+        rebuild_index(self.benchmarks, self.index)
+        self.assertEqual(index_status(self.benchmarks, self.index)[0], "ok")
+        self.add("QA-IN", "test.jsonl", HINDI_Q)  # a new benchmark
+        status, reason = index_status(self.benchmarks, self.index)
+        self.assertEqual(status, "stale", reason)
+        self.assertEqual(index_status(self.benchmarks, self.index, max_count=5)[0], "stale")  # other settings
+
+    def test_missing_benchmark_folder(self):
+        with self.assertRaises(FileNotFoundError):
+            index_status([{"path": f"{self.tmp.name}/nothing"}], self.index)
+
+    def test_old_index_without_fingerprint(self):
+        # an index built before fingerprints were recorded: stale when its benchmark names differ (IndicMMLU-Pro)
+        build_index([("QA", f"{self.bench}/QA/test.jsonl")], self.index)
+        with open(f"{self.index}/index.json") as f:
+            info = json.load(f)
+        del info["sources_fingerprint"]
+        with open(f"{self.index}/index.json", "w") as f:
+            json.dump(info, f)
+        self.assertEqual(index_status(self.benchmarks, self.index)[0], "ok")
+        self.add("IndicMMLU-Pro", "test.jsonl", HINDI_Q)
+        status, reason = index_status(self.benchmarks, self.index)
+        self.assertEqual(status, "stale")
+        self.assertIn("IndicMMLU-Pro", reason)
+
+    def test_rebuild_swaps_and_keeps_previous(self):
+        rebuild_index(self.benchmarks, self.index)
+        self.add("QA-IN", "test.jsonl", HINDI_Q)
+        rebuild_index(self.benchmarks, self.index)
+        with open(f"{self.index}/index.json") as f:
+            self.assertEqual(json.load(f)["benchmarks"], ["QA", "QA-IN"])
+        with open(f"{self.index}.previous/index.json") as f:
+            self.assertEqual(json.load(f)["benchmarks"], ["QA"])
+        self.assertEqual([n for n in os.listdir(self.tmp.name) if "building" in n], [])  # no leftovers
+
+    def test_build_step(self):
+        step = BuildDecontIndex(self.benchmarks, self.index)
+        list(step.run())
+        self.assertEqual(index_status(self.benchmarks, self.index)[0], "ok")
+        decont = BenchmarkDecontamination(self.index)
+        self.assertEqual(decont.decontaminate(Document(text=ENGLISH_Q, id="a"))[0], "drop")
+        built = os.path.getmtime(f"{self.index}/hashes.npy")
+        list(step.run())  # up to date: not built again
+        self.assertEqual(os.path.getmtime(f"{self.index}/hashes.npy"), built)
 
 
 if __name__ == "__main__":

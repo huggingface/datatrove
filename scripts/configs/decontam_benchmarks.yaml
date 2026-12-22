@@ -1,0 +1,174 @@
+# Benchmarks for decontamination: the Hugging Face datasets the model is tested on. Their eval splits (test,
+# validation, dev) are downloaded, never the train splits, and the decontamination step removes their text from the
+# training pages.
+#
+#   python scripts/nl_filter/download_benchmarks.py --out <folder>          # downloads everything below
+#   python scripts/nl_filter/build_decontam_index.py --config <filter yaml> # builds the index from <folder>
+#
+# Then in the filter yaml (decontamination.benchmarks):
+#   - {path: <folder>/benchmarks_indic, name_by: folder}
+#   - {path: <folder>/benchmarks_extra, name_by: folder}
+#
+# Gated datasets (gated: true): accept their terms on huggingface.co with your account first, then give your token
+# (HF_TOKEN=... or `hf auth login`). The data is never put in this repository: everyone downloads it themselves.
+#
+# Not here: the eval team's lm-eval benchmark files (about 1,440 tasks). They are not on Hugging Face; on the
+# cluster add their folder to decontamination.benchmarks with name_by: file.
+#
+# Fields of each benchmark:
+#   name       folder name, and the benchmark name in the index
+#   repo       Hugging Face dataset
+#   group      sub-folder of --out (benchmarks_indic or benchmarks_extra)
+#   files      file patterns to download (* matches anything, also /). {lang} is replaced by every entry of languages
+#   eval_only  true: keep only files whose path says valid / test / dev / eval, and not train
+#   revision   branch or commit (e.g. refs/convert/parquet for the parquet copy of a script dataset). Default: main
+#   gated      true: needs the terms accepted on Hugging Face
+#   note       why it is downloaded this way
+
+benchmarks:
+  # ---------------- Indic ----------------
+  - name: IndicMMLU-Pro
+    repo: LinguaLift/IndicMMLU-Pro
+    group: benchmarks_indic
+    files: ["data/indic_mmlu_pro/*/test/*.arrow", "data/indic_mmlu_pro/*/validation/*.arrow", README.md]
+  - name: IndicQA
+    repo: ai4bharat/IndicQA
+    group: benchmarks_indic
+    files: ["data/*.json", README.md]
+    note: the whole set is an eval set
+  - name: IndicSentiment
+    repo: ai4bharat/IndicSentiment
+    group: benchmarks_indic
+    files: ["data/test/*.json", "data/validation/*.json", README.md]
+  - name: indicxnli
+    repo: Divyanshu/indicxnli
+    group: benchmarks_indic
+    files: ["forward/dev/*.json", "forward/test/*.json", README.md]
+  - name: IN22-Gen
+    repo: ai4bharat/IN22-Gen
+    group: benchmarks_indic
+    files: ["data/*", README.md]
+    gated: true
+    note: the whole set is a test set (Hugging Face calls its split "train")
+  - name: IN22-Conv
+    repo: ai4bharat/IN22-Conv
+    group: benchmarks_indic
+    files: ["data/*", README.md]
+    gated: true
+    note: the whole set is a test set (Hugging Face calls its split "train")
+  - name: MILU
+    repo: ai4bharat/MILU
+    group: benchmarks_indic
+    files: ["*/test-*", "*/validation-*", README.md]
+    gated: true
+  - name: flores_plus
+    repo: openlanguagedata/flores_plus
+    group: benchmarks_indic
+    files: ["dev/{lang}.*", "devtest/{lang}.*", README.md]
+    gated: true
+    note: Indic languages and English only (the whole set has 200+ languages)
+    languages: [asm_Beng, ben_Beng, brx_Deva, doi_Deva, eng_Latn, gom_Deva, guj_Gujr, hin_Deva, kan_Knda, kas_Arab,
+                kas_Deva, mai_Deva, mal_Mlym, mar_Deva, mni_Beng, mni_Mtei, npi_Deva, ory_Orya, pan_Guru, san_Deva,
+                sat_Olck, snd_Arab, snd_Deva, tam_Taml, tel_Telu, urd_Arab]
+  # the Indic benchmarks of the eka-eval benchmark list
+  - name: MMLU-IN
+    repo: sarvamai/mmlu-indic
+    group: benchmarks_indic
+    files: ["*.parquet"]
+    eval_only: true
+    note: includes the romanised versions
+  - name: TriviaQA-IN
+    repo: sarvamai/trivia-qa-indic-mcq
+    group: benchmarks_indic
+    files: ["*.parquet"]
+    eval_only: true
+  - name: GSM8K-IN
+    repo: sarvamai/gsm8k-indic
+    group: benchmarks_indic
+    files: ["*.parquet"]
+    eval_only: true
+    note: includes the romanised versions
+  - name: BoolQ-IN
+    repo: sarvamai/boolq-indic
+    group: benchmarks_indic
+    files: ["*.parquet"]
+    eval_only: true
+  - name: ARC-Challenge-IN
+    repo: sarvamai/arc-challenge-indic
+    group: benchmarks_indic
+    files: ["*.parquet"]
+    eval_only: true
+  - name: IndicGenBench_crosssum_in
+    repo: google/IndicGenBench_crosssum_in
+    group: benchmarks_indic
+    files: ["*.json"]
+    eval_only: true
+  - name: IndicGenBench_xquad_in
+    repo: google/IndicGenBench_xquad_in
+    group: benchmarks_indic
+    files: ["*.json"]
+    eval_only: true
+  - name: IndicGenBench_xorqa_in
+    repo: google/IndicGenBench_xorqa_in
+    group: benchmarks_indic
+    files: ["*.json"]
+    eval_only: true
+  - name: IndicGenBench_flores_in
+    repo: google/IndicGenBench_flores_in
+    group: benchmarks_indic
+    files: ["*.json"]
+    eval_only: true
+
+  # ---------------- English, code, tools, long context ----------------
+  # the eka-eval benchmarks that are not in the eval team's folder
+  - name: SQuAD
+    repo: rajpurkar/squad
+    group: benchmarks_extra
+    files: ["*.parquet"]
+    eval_only: true
+  - name: QuAC
+    repo: allenai/quac
+    group: benchmarks_extra
+    files: ["*.parquet"]
+    eval_only: true
+    revision: refs/convert/parquet
+    note: a script dataset; its parquet copy is used
+  - name: TriviaQA
+    repo: mandarjoshi/trivia_qa
+    group: benchmarks_extra
+    files: ["rc.nocontext/*"]
+    eval_only: true
+    note: questions and answers only, not the web pages (rc.nocontext)
+  - name: NaturalQuestions
+    repo: google-research-datasets/nq_open
+    group: benchmarks_extra
+    files: ["*.parquet"]
+    eval_only: true
+  - name: PythonSaga
+    repo: LingoIITGN/PythonSaga
+    group: benchmarks_extra
+    files: ["*.jsonl"]
+    note: the whole set is an eval set
+  - name: MathQA-Python
+    repo: dtruong46me/mathqa-python
+    group: benchmarks_extra
+    files: ["*.parquet"]
+    eval_only: true
+  - name: API-Bank
+    repo: liminghao1630/API-Bank
+    group: benchmarks_extra
+    files: ["test-data/*"]
+  - name: APIBench
+    repo: gorilla-llm/APIBench
+    group: benchmarks_extra
+    files: ["*_eval.json"]
+  - name: ZeroSCROLLS
+    repo: tau/zero_scrolls
+    group: benchmarks_extra
+    files: [gov_report.zip, summ_screen_fd.zip]
+    note: only the two sub-tasks eka-eval uses
+
+# Left out on purpose:
+#   InfiniteBench (xinrongzhang2022/InfiniteBench): mostly whole novels and code repositories; decontaminating against
+#     them would remove the books themselves from web data
+#   Needle-in-a-Haystack: generated text, nothing to decontaminate
