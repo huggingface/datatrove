@@ -18,6 +18,7 @@ batch carries both names, so sources and batches never overwrite or skip each ot
 """
 
 import datetime
+import gzip
 import hashlib
 import importlib.metadata
 import json
@@ -193,6 +194,36 @@ def _sinfo(args: list[str]) -> str | None:
     return result.stdout if result.returncode == 0 else ""
 
 
+def low_memory_nodes(config: dict) -> list[tuple[str, int, int]]:
+    """Nodes of the partition with free CPUs but not enough free memory (as the node itself reports it) for the
+    tasks Slurm could put there: (node, free CPUs, free GB). Slurm here does not count memory, so it places tasks on
+    nodes whose memory is held by other users' jobs, where our tasks ran ~100x slower. Nodes already excluded are
+    left out. [] if sinfo is not available."""
+    slurm = config["slurm"]
+    out = _sinfo(["-N", "-p", slurm["partition"], "-o", "%n %C %e"]) if slurm.get("partition") else None
+    excluded = set(str((slurm.get("sbatch_args") or {}).get("exclude", "")).split(",")) | set(
+        slurm.get("avoid_nodes") or []
+    )
+    cpus, task_gb = (
+        max(1, int(slurm.get("cpus_per_task") or 1)),
+        slurm.get("mem_per_cpu_gb", 2) * (slurm.get("cpus_per_task") or 1),
+    )
+    found = {}
+    for line in (out or "").splitlines():
+        parts = line.split()
+        if len(parts) < 3 or parts[0] in excluded:
+            continue
+        try:
+            idle = int(parts[1].split("/")[1])
+            free_gb = int(parts[2]) // 1024
+        except (IndexError, ValueError):  # e.g. N/A
+            continue
+        fits = min(idle // cpus, int(slurm.get("tasks") or 1))  # tasks Slurm could put on this node
+        if fits > 0 and free_gb < fits * task_gb:
+            found[parts[0]] = (parts[0], idle, free_gb)
+    return sorted(found.values())
+
+
 def _writable(path: str) -> bool:
     """Can we create path (it, or its nearest existing parent, is writable)?"""
     while path and not os.path.exists(path):
@@ -298,6 +329,18 @@ def preflight(config: dict, check_slurm: bool = True) -> tuple[list[str], list[s
                 errors.append(f"sbatch_args.nodelist: every node is drained or down: {bad}")
             elif bad:
                 warnings.append(f"sbatch_args.nodelist: some nodes are drained or down: {bad}")
+
+    # nodes that look free but whose memory is held by other users' jobs (Slurm does not count memory here)
+    if states and states.strip():
+        low = low_memory_nodes(config)
+        if low:
+            listed = ", ".join(f"{node} ({gb} GB free)" for node, _, gb in low)
+            what = (
+                "excluded at submit" if slurm.get("avoid_low_memory_nodes", True) else "add them to slurm.avoid_nodes"
+            )
+            warnings.append(
+                f"{len(low)} nodes with free CPUs but too little free memory for our tasks ({what}): {listed}"
+            )
 
     # another batch deduplicating now? (submitting refuses it, unless --force)
     held = read_lock(config) if config.get("dedup", {}).get("enabled") else None
@@ -473,8 +516,9 @@ def _jsonl_lines(folder: str) -> int:
     total = 0
     for root, _, names in os.walk(folder):
         for name in names:
-            if ".jsonl" in name:
-                with open(os.path.join(root, name), "rb") as f:
+            if ".jsonl" in name:  # plain or gzip (removed_compression)
+                opener = gzip.open if name.endswith(".gz") else open
+                with opener(os.path.join(root, name), "rb") as f:
                     total += sum(1 for _ in f)
     return total
 
@@ -673,3 +717,41 @@ def write_report(config: dict, command: str) -> str:
         f.writelines(json.dumps(entry, ensure_ascii=False) + "\n" for entry in history)
     logger.info(f"report: {path}")
     return path
+
+
+def _folder_size(folder: str) -> int:
+    total = 0
+    for root, _, names in os.walk(folder):
+        for name in names:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+
+def clean_batch(config: dict, command: str, dry_run: bool = False) -> tuple[bool, list[str]]:
+    """Deletes the work folders of a finished batch: filtered/<SOURCE>/<run>/ (pages before dedup) and
+    minhash/<SOURCE>/<run>/ (signatures, buckets, clusters). Only when the batch report says complete; never
+    touches doc_extractor/, removed/, logs/ or the indexes of the earlier batches (url_index/, exact_index/,
+    minhash_index/). Returns (cleaned, messages)."""
+    import shutil
+
+    paths = batch_paths(config)
+    status = build_report(config, command)[1]["status"]
+    if status != "complete":
+        return False, [f"not cleaned: the batch is {status} (see {command} --report)"]
+    lock = read_lock(config)
+    if lock and lock.get("run_name") == run_name(config) and lock.get("source") == source_name(config):
+        return False, ["not cleaned: this batch still holds the dedup lock (its finish job has not run yet)"]
+    messages = []
+    for key in ("filtered", "minhash"):
+        folder = paths[key]
+        if not os.path.isdir(folder):
+            messages.append(f"{folder}: already gone")
+            continue
+        size = _folder_size(folder)
+        if not dry_run:
+            shutil.rmtree(folder)
+        messages.append(f"{'would delete' if dry_run else 'deleted'} {folder} ({size / 1e9:.2f} GB)")
+    return True, messages

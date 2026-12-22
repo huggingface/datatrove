@@ -52,7 +52,12 @@ run_name: batch_2026-12-16
 # Below: english and the 22 scheduled languages of India (Manipuri in both its scripts)
 languages: [eng_Latn, asm_Beng, ben_Beng, brx_Deva, doi_Deva, guj_Gujr, hin_Deva, kan_Knda, kas_Arab, gom_Deva,
   mai_Deva, mal_Mlym, mni_Beng, mni_Mtei, mar_Deva, npi_Deva, ory_Orya, pan_Guru, san_Deva, sat_Olck, snd_Arab,
-  tam_Taml, tel_Telu, urd_Arab]
+  tam_Taml, tel_Telu, urd_Arab,
+  # the same 22 languages in their other scripts (every one GlotLID and FineWeb-2 have): romanized text, Konkani
+  # in Latin script, Kashmiri and Sindhi in Devanagari, Punjabi in Shahmukhi (pnb_Arab). Each gets its own folder
+  asm_Latn, ben_Latn, brx_Latn, gom_Latn, guj_Latn, hin_Latn, kan_Latn, kas_Deva, kas_Latn, mal_Latn, mar_Latn,
+  mni_Latn, npi_Latn, ory_Latn, pan_Latn, pnb_Arab, san_Latn, sat_Latn, snd_Deva, snd_Latn, tam_Latn, tel_Latn,
+  urd_Latn]
 
 # GlotLID labels that count as another language. GlotLID often labels Hindi as a close Hindi-belt language
 # (Angika, Bhojpuri, Magahi, Awadhi, Chhattisgarhi): these pages are treated as Hindi (its filters, its folder,
@@ -117,6 +122,10 @@ dedup:
   # with languages: null, a small job submits the dedup jobs after the filter job (needs sbatch on the compute
   # nodes). false: run the script again with --dedup-only when the filter job is done
   launcher: true
+  # tasks of the dedup jobs that read the pages (url_1, exact_1, minhash_1, minhash_4) of each language. Not set =
+  # slurm.tasks (one per input file). With many input files set it lower, e.g. {default: 10, eng_Latn: 200}:
+  # every language gets 4 such jobs, so 1000 tasks each would be ~100k mostly empty Slurm tasks
+  # tasks: {default: 10, eng_Latn: 200}
   # tasks of the url_2 and exact_2 jobs (each takes a range of hashes). 1 is fine up to a few hundred GB of text
   exact_finder_tasks: 1
   # MinHash job 2 (buckets) runs 14 buckets x this many tasks. For a whole crawl use e.g. 10
@@ -146,5 +155,20 @@ slurm:
   mem_per_cpu_gb: 8
   # extra sbatch options for every job, e.g. {nodelist: "soketlab-slurm[042,081]"}. {} = none
   sbatch_args: {}
+  # nodes never to run on (added to sbatch_args exclude). These were ~100x slower for us: other users' jobs
+  # hold most of their memory. Check with: sinfo -N -o "%N %C %e" (free memory). [] = none
+  avoid_nodes: [soketlab-slurm003, soketlab-slurm028, soketlab-slurm065, soketlab-slurm067]
+  # true = at submit, also skip the nodes that have free CPUs but not enough free memory for our tasks (other users'
+  # jobs hold it; Slurm does not count memory here, so it would put our tasks there)
+  avoid_low_memory_nodes: true
+  # threads per task for numpy/torch/the word tokenizers (OMP_NUM_THREADS etc.). Without a limit each task starts
+  # a thread per CPU of the node and the tasks of a node slow each other down
+  threads_per_task: 1
   # python environment with datatrove installed; every task activates it before it starts
   venv_path: /projects/data/home_backup2/sandipan/Data_Processing/soket_datatrove/.venv/bin/activate
+
+# dropped pages (removed/<SOURCE>/<run>/...): gzip, or null for plain jsonl. Read gzip ones with zcat
+removed_compression: gzip
+# true = when a batch is complete, its finish job deletes filtered/ and minhash/ of that batch (the pages before
+# dedup and the MinHash work files; the output, removed/, logs and dedup indexes are kept). Or run --clean by hand
+clean_when_done: false

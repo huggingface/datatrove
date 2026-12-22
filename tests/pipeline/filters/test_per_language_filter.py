@@ -321,8 +321,63 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
     def test_sbatch_args(self):
         self.config["languages"] = ["hin_Deva"]
         self.config["slurm"]["sbatch_args"] = {"nodelist": "node[1-2]"}
+        self.config["slurm"]["avoid_nodes"] = []
         for executor in self.script.build_executors(self.config):
             self.assertEqual(executor._sbatch_args, {"nodelist": "node[1-2]"})
+
+    def test_dedup_tasks(self):
+        self.config["languages"] = ["eng_Latn", "hin_Deva"]
+        self.config["slurm"]["tasks"] = 1000
+        self.config["dedup"]["tasks"] = {"default": 10, "eng_Latn": 200}
+        executors = self.script.build_executors(self.config)
+        self.assertEqual(executors[0].world_size, 1000)  # the filter job: one task per file
+        sizes = {}
+        for executor in executors[1:]:
+            language = "eng_Latn" if "_eng_Latn_" in executor.job_name else "hin_Deva"
+            if executor.job_name.split("_")[-1] in ("url1", "exact1", "mh1", "mh4"):  # the jobs that read the pages
+                sizes.setdefault(language, set()).add(executor.world_size)
+        self.assertEqual(sizes, {"eng_Latn": {200}, "hin_Deva": {10}})
+        self.config["dedup"]["tasks"] = 50
+        self.assertEqual(self.script.dedup_tasks(self.config, "hin_Deva"), 50)
+        del self.config["dedup"]["tasks"]
+        self.assertEqual(self.script.dedup_tasks(self.config, "hin_Deva"), 1000)
+
+    def test_avoid_nodes_added_to_exclude(self):
+        self.config["languages"] = ["hin_Deva"]
+        self.config["slurm"]["sbatch_args"] = {"exclude": "node1,node2"}
+        self.config["slurm"]["avoid_nodes"] = ["node2", "node3"]
+        for executor in self.script.build_executors(self.config):
+            self.assertEqual(executor._sbatch_args, {"exclude": "node1,node2,node3"})
+        self.config["slurm"]["sbatch_args"] = {}
+        self.assertEqual(self.script.sbatch_args(self.config), {"exclude": "node2,node3"})
+
+    def test_threads_limited_in_every_job(self):
+        self.config["languages"] = ["hin_Deva"]
+        self.config["slurm"]["threads_per_task"] = 1
+        venv = self.config["slurm"]["venv_path"]
+        for executor in self.script.build_executors(self.config):
+            script = executor.get_launch_file_contents({}, "run")
+            self.assertIn(f"source {venv} && export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1", script)
+            self.assertIn("TOKENIZERS_PARALLELISM=false", script)
+
+    def test_removed_pages_gzip(self):
+        self.config["languages"] = ["hin_Deva"]
+        executors = self.script.build_executors(self.config)
+        writers = [
+            getattr(step, name)
+            for executor in executors
+            for step in executor.pipeline
+            for name in ("exclusion_writer", "removed_writer")
+            if getattr(step, name, None) is not None
+        ]
+        self.assertGreaterEqual(len(writers), 4)  # url filter, language filters, dedup, near dedup (+ decontam)
+        for writer in writers:
+            self.assertEqual(writer.compression, "gzip")
+            self.assertTrue(writer.output_filename.template.endswith(".jsonl.gz"))
+        self.config["removed_compression"] = None
+        writer = self.script.build_executor(self.config).pipeline[1].exclusion_writer
+        self.assertIsNone(writer.compression)
+        self.assertTrue(writer.output_filename.template.endswith(".jsonl"))
 
     def test_sources_do_not_clash(self):
         """two sources with the same run_name: different files, logs, jobs and index names"""

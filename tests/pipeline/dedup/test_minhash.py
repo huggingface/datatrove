@@ -266,6 +266,23 @@ class TestMinhash(unittest.TestCase):
         assert len(cluster_ids) == 5  # number of clusters with > 1 element + 1 (empty cluster has id -1)
 
     @use_hash_configs()
+    def test_s2_more_workers_than_lines(self, hash_config):
+        """A language with one page: 2 workers per bucket must not crash; the first does the bucket, the second
+        reads nothing."""
+        sigs_folder = os.path.join(self.tmp_dir, "few_signatures")
+        buckets_folder = os.path.join(self.tmp_dir, "few_buckets")
+        config = MinhashConfig(hash_config=hash_config)
+        MinhashDedupSignature(output_folder=sigs_folder, config=config)([Document(text=lorem_ipsum[:200], id="0")])
+        buckets_block = MinhashDedupBuckets(input_folder=sigs_folder, output_folder=buckets_folder, config=config)
+        sig_files = get_datafolder(sigs_folder).list_files(subdirectory="bucket_000")
+        hash_min, hash_max = buckets_block.get_worker_hash_range(sig_files, rank=1, world_size=config.num_buckets * 2)
+        assert hash_min == hash_max  # second worker: empty range
+        first = buckets_block.get_worker_hash_range(sig_files, rank=0, world_size=config.num_buckets * 2)
+        assert first[0] == 0 and first[1] > first[0]  # first worker: the whole range
+        for rank in range(config.num_buckets * 2):
+            buckets_block(None, rank=rank, world_size=config.num_buckets * 2)
+
+    @use_hash_configs()
     def test_multiprocess_s2(self, hash_config):
         sigs_folder = os.path.join(self.tmp_dir, "b_signatures")
         buckets_folder1 = os.path.join(self.tmp_dir, "b_buckets")

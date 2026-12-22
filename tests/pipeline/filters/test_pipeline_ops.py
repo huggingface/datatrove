@@ -100,15 +100,32 @@ class TestPreflight(OpsTestCase):
         self.config["slurm"]["sbatch_args"] = {"nodelist": "node1"}
         answers = {
             "partition missing": ["", ""],
-            "node missing": ["node1 idle\n", ""],
-            "node drained": ["node1 drain\n", "node1 drain\n"],
+            "node missing": ["node1 idle\n", "", ""],
+            "node drained": ["node1 drain\n", "node1 drain\n", ""],
         }
         for name, outputs in answers.items():
             with self.subTest(name), mock.patch.object(self.ops, "_sinfo", side_effect=outputs):
                 errors, _, _ = self.ops.preflight(self.config)
                 self.assertTrue(errors, name)
-        with mock.patch.object(self.ops, "_sinfo", side_effect=["node1 idle\n", "node1 idle\n"]):
+        with mock.patch.object(self.ops, "_sinfo", side_effect=["node1 idle\n", "node1 idle\n", ""]):
             self.assertEqual(self.ops.preflight(self.config)[0], [])
+
+    def test_low_memory_nodes_warned(self):
+        # tasks of 2 CPUs x 8 GB = 16 GB, 2 tasks: a node with free CPUs needs up to 32 GB free
+        self.config["slurm"].update(avoid_nodes=["n4"], cpus_per_task=2, mem_per_cpu_gb=8, tasks=2)
+        sinfo = (
+            "n1 208/16/0/224 40960\n"  # 40 GB free: ok
+            "n2 64/160/0/224 8468\n"  # 8 GB free: too little
+            "n3 224/0/0/224 1000\n"  # no free CPU: Slurm puts nothing there
+            "n4 0/224/0/224 100\n"  # already avoided
+            "n5 223/1/0/224 100\n"  # 1 free CPU: a 2-CPU task does not fit
+        )
+        with mock.patch.object(self.ops, "_sinfo", return_value=sinfo):
+            self.assertEqual(self.ops.low_memory_nodes(self.config), [("n2", 160, 8)])
+            _, warnings, _ = self.ops.preflight(self.config)
+        self.assertTrue(
+            any("1 nodes with free CPUs but too little free memory" in w and "n2 (8 GB free)" in w for w in warnings)
+        )
 
     def test_resume_note(self):
         os.makedirs(f"{self.tmp}/out/logs/cc/b1/filter/completions")
@@ -235,6 +252,57 @@ class TestReport(OpsTestCase):
             history = [json.loads(line) for line in f]
         self.assertEqual([entry["run_name"] for entry in history], ["b1", "b2"])
         self.assertTrue(os.path.isfile(f"{self.tmp}/out/logs/cc/b1/report.md"))
+
+    def test_gzip_removed_pages_counted(self):
+        """removed_compression: gzip writes .jsonl.gz: the report counts their lines too"""
+        self.make_batch()
+        folder = f"{self.tmp}/out/removed/cc/b1/gopher_qual/hin_Deva"
+        os.remove(f"{folder}/00000.jsonl")
+        with gzip.open(f"{folder}/00000.jsonl.gz", "wt") as f:
+            f.write("{}\n" * 2)
+        report, _ = self.ops.build_report(self.config, "cmd")
+        self.assertIn("| hin_Deva | 3 | 2 | 0 | 2 | 0 | 1 | 0 | 2 |", report)
+
+    def complete_batch(self):
+        """make_batch with every task done, its lock released, and the work folders of the batch present"""
+        self.make_batch()
+        open(f"{self.tmp}/out/logs/cc/b1/filter/completions/00001", "w").close()
+        out = f"{self.tmp}/out"
+        for folder in ("filtered/cc/b1/hin_Deva", "minhash/cc/b1/hin_Deva/minhash", "minhash_index/hin_Deva"):
+            os.makedirs(f"{out}/{folder}")
+            with open(f"{out}/{folder}/00000.bin", "wb") as f:
+                f.write(b"x" * 10)
+
+    def test_clean_finished_batch(self):
+        self.complete_batch()
+        out = f"{self.tmp}/out"
+        cleaned, messages = self.ops.clean_batch(self.config, "cmd", dry_run=True)
+        self.assertTrue(cleaned)
+        self.assertTrue(os.path.isdir(f"{out}/filtered/cc/b1"))  # dry run: nothing deleted
+        self.assertTrue(any("would delete" in m for m in messages))
+        cleaned, _ = self.ops.clean_batch(self.config, "cmd")
+        self.assertTrue(cleaned)
+        self.assertFalse(os.path.exists(f"{out}/filtered/cc/b1"))
+        self.assertFalse(os.path.exists(f"{out}/minhash/cc/b1"))
+        # kept: output, dropped pages, logs, the index of the earlier batches
+        for kept in ("doc_extractor/cc/hin_Deva/b1", "removed/cc/b1", "logs/cc/b1", "minhash_index/hin_Deva"):
+            self.assertTrue(os.path.isdir(f"{out}/{kept}"), kept)
+
+    def test_clean_refused_for_unfinished_batch(self):
+        self.make_batch()  # one filter task failed
+        os.makedirs(f"{self.tmp}/out/filtered/cc/b1/hin_Deva")
+        cleaned, messages = self.ops.clean_batch(self.config, "cmd")
+        self.assertFalse(cleaned)
+        self.assertIn("incomplete", messages[0])
+        self.assertTrue(os.path.isdir(f"{self.tmp}/out/filtered/cc/b1/hin_Deva"))
+
+    def test_clean_refused_while_batch_holds_lock(self):
+        self.complete_batch()
+        self.ops.acquire_lock(self.config)
+        cleaned, messages = self.ops.clean_batch(self.config, "cmd")
+        self.assertFalse(cleaned)
+        self.assertIn("lock", messages[0])
+        self.assertTrue(os.path.isdir(f"{self.tmp}/out/filtered/cc/b1"))
 
     def test_report_before_submit(self):
         report, summary = self.ops.build_report(self.config, "cmd")

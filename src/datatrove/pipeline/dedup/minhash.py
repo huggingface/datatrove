@@ -371,7 +371,12 @@ class MinhashDedupBuckets(PipelineStep):
                 line_size = struct.calcsize(f"{self.config.hashes_per_bucket}{self.config.hash_config.struct_format}I")
                 L, rem = divmod(f.size, line_size)
                 assert rem == 0, "file size not divisible by line size"
-                assert L >= workers_per_bucket, f"tried to use {workers_per_bucket=} but there are only {L} lines"
+                if L < workers_per_bucket:
+                    # too few lines to split (a language with only a few pages): the first worker takes the whole
+                    # range and the others an empty one ([max, max) reads nothing)
+                    if bucket_worker > 0:
+                        hash_min = hash_max
+                    return hash_min, hash_max
                 if bucket_worker > 0:
                     # not first
                     f.seek(line_size * (L // workers_per_bucket) * bucket_worker, os.SEEK_SET)

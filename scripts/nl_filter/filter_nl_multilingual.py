@@ -82,9 +82,11 @@ from pipeline_ops import (  # noqa: E402
     add_job_ids,
     batch_paths,
     build_report,
+    clean_batch,
     index_name,
     input_folder,
     input_glob,
+    low_memory_nodes,
     preflight,
     release_lock,
     run_name,
@@ -108,15 +110,64 @@ TEXT_DEDUP = ExactDedupConfig(content_getter=document_text, hash_config=HASH, on
 PLACEHOLDER = "placeholder.parquet"  # empty file, see add_placeholders
 
 
+# libraries that start one thread per CPU of the node (numpy/BLAS, torch, the word tokenizers): with many tasks
+# on a node they fight for the CPUs. Each task gets as many threads as it has CPUs (slurm.threads_per_task)
+THREAD_VARS = (
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "RAYON_NUM_THREADS",
+)
+
+
+def env_command(config: dict) -> str:
+    """Run by every Slurm task before it starts: activate the venv and limit the threads of each task."""
+    slurm = config["slurm"]
+    threads = slurm.get("threads_per_task") or 1
+    exports = " ".join(f"{name}={threads}" for name in THREAD_VARS)
+    return f"source {slurm['venv_path']} && export {exports} TOKENIZERS_PARALLELISM=false"
+
+
+def sbatch_args(config: dict) -> dict:
+    """slurm.sbatch_args, with slurm.avoid_nodes (nodes known to be slow, e.g. busy with other users' jobs)
+    added to its exclude list."""
+    slurm = config["slurm"]
+    args = dict(slurm.get("sbatch_args") or {})
+    avoid = [node for node in slurm.get("avoid_nodes") or [] if node]
+    if avoid:
+        excluded = [node for node in str(args.get("exclude", "")).split(",") if node]
+        args["exclude"] = ",".join(dict.fromkeys(excluded + avoid))
+    return args
+
+
 def slurm_args(config: dict) -> dict:
     slurm = config["slurm"]
     return {
         "workers": slurm["workers"],
         "partition": slurm["partition"],
-        "venv_path": slurm["venv_path"],  # python environment the slurm jobs activate
+        "env_command": env_command(config),  # activates the venv (slurm.venv_path), limits the threads
         # extra sbatch options, e.g. {"nodelist": "soketlab-slurm[042,081]"} to run only on those nodes
-        "sbatch_args": slurm.get("sbatch_args") or {},
+        "sbatch_args": sbatch_args(config),
     }
+
+
+def dedup_tasks(config: dict, language: str) -> int:
+    """Tasks of the dedup jobs that read the pages of one language. dedup.tasks: a number, or a map with a
+    "default" and per-language numbers (e.g. {default: 10, eng_Latn: 200}); not set = slurm.tasks. Fewer tasks than
+    the filter job is fine (a task then reads several files) and avoids thousands of near-empty tasks for small
+    languages. Keep it the same when you re-run a batch: finished tasks are skipped by their number."""
+    tasks = (config.get("dedup") or {}).get("tasks")
+    if isinstance(tasks, dict):
+        tasks = tasks.get(language, tasks.get("default"))
+    return int(tasks or config["slurm"]["tasks"])
+
+
+def removed_writer(config: dict, folder: str, output_filename: str) -> JsonlWriter:
+    """Writer of the dropped pages (removed/). gzip by default (removed_compression: null = plain jsonl): the
+    dropped pages are more than the kept ones. Read them with zcat, or gzip.open in python."""
+    return JsonlWriter(folder, output_filename=output_filename, compression=config.get("removed_compression", "gzip"))
 
 
 def dedup_enabled(config: dict) -> bool:
@@ -157,7 +208,7 @@ def decontam_steps(config: dict, removed_folder: str, removed_name: str) -> list
         BenchmarkDecontamination(
             decont["index"],
             max_removed_ratio=decont.get("max_removed_ratio", 0.5),
-            removed_writer=JsonlWriter(removed_folder, output_filename=removed_name, compression=None),
+            removed_writer=removed_writer(config, removed_folder, removed_name),
         )
     ]
 
@@ -188,13 +239,7 @@ def build_reader(config: dict) -> list:
         ]
     return [
         WarcReader(input_folder(config), **common),
-        URLFilter(
-            exclusion_writer=JsonlWriter(
-                f"{batch_paths(config)['removed']}/url",
-                output_filename="${rank}.jsonl",
-                compression=None,  # plain jsonl, no gzip
-            )
-        ),
+        URLFilter(exclusion_writer=removed_writer(config, f"{batch_paths(config)['removed']}/url", "${rank}.jsonl")),
         Trafilatura(favour_precision=True),
     ]
 
@@ -224,11 +269,11 @@ def build_executor(config: dict) -> SlurmPipelineExecutor:
                 override_folder=config.get("language_overrides"),
                 adult_filter=config.get("adult_filter", False),
                 min_script_share=config.get("min_script_share"),
-                exclusion_writer=JsonlWriter(
+                exclusion_writer=removed_writer(
+                    config,
                     removed,
-                    # reason/language/file, e.g. removed/<SOURCE>/<run>/gopher_qual/hin_Deva/00000.jsonl
-                    output_filename="${filter_reason}/${language}_${language_script}/${rank}.jsonl",
-                    compression=None,
+                    # reason/language/file, e.g. removed/<SOURCE>/<run>/gopher_qual/hin_Deva/00000.jsonl.gz
+                    "${filter_reason}/${language}_${language_script}/${rank}.jsonl",
                 ),
             ),
             FTFYFormatter(),  # fix encoding issues. Important in a multilingual setting
@@ -277,7 +322,7 @@ def build_dedup_executors(
     use_index = incremental(config)
     # the same number of tasks for every job that reads the pages: they must read the files in the same way
     per_file = {
-        "tasks": slurm["tasks"],
+        "tasks": dedup_tasks(config, language),
         "time": slurm["time"],
         "cpus_per_task": slurm["cpus_per_task"],
         "mem_per_cpu_gb": slurm["mem_per_cpu_gb"],
@@ -315,9 +360,7 @@ def build_dedup_executors(
         for kind, dedup_config, reason in found:
             writer = None
             if reason not in written:
-                writer = JsonlWriter(
-                    f"{removed}/{reason}/{language}", output_filename="${rank}.jsonl", compression=None
-                )
+                writer = removed_writer(config, f"{removed}/{reason}/{language}", "${rank}.jsonl")
                 written.add(reason)
             steps.append(
                 ExactDedupFilter(data_folder=f"{work}/{kind}/duplicates", config=dedup_config, exclusion_writer=writer)
@@ -414,9 +457,7 @@ def build_dedup_executors(
             *drop_found(),
             MinhashDedupFilter(
                 input_folder=f"{minhash}/remove_ids",
-                exclusion_writer=JsonlWriter(
-                    f"{removed}/near_dedup/{language}", output_filename="${rank}.jsonl", compression=None
-                ),
+                exclusion_writer=removed_writer(config, f"{removed}/near_dedup/{language}", "${rank}.jsonl"),
             ),
             *decontam_steps(config, f"{removed}/decontam/{language}", "${rank}.jsonl"),
             *pii_steps(config),
@@ -562,6 +603,9 @@ def finish(config: dict, command: str) -> None:
     if status == "complete":
         if release_lock(config):
             logger.info("batch complete: dedup lock released")
+        if config.get("clean_when_done"):  # delete filtered/ and minhash/ of this batch
+            for message in clean_batch(config, command)[1]:
+                logger.info(message)
     else:
         logger.warning(f"batch incomplete: the dedup lock is kept. See {path}, then re-run: {command}")
 
@@ -579,7 +623,14 @@ def main() -> None:
     )
     action.add_argument("--check", action="store_true", help="only run the checks, submit nothing")
     action.add_argument("--report", action="store_true", help="write the batch report, submit nothing")
+    action.add_argument(
+        "--clean",
+        action="store_true",
+        help="delete the work folders of this finished batch (filtered/ and minhash/; the output, removed/, logs and"
+        " the dedup indexes are kept). Refused if the batch is not complete",
+    )
     action.add_argument("--finish", action="store_true", help=argparse.SUPPRESS)  # run by the finish job
+    parser.add_argument("--dry-run", action="store_true", help="with --clean: only show what would be deleted")
     parser.add_argument("--force", action="store_true", help="take the dedup lock even if another batch holds it")
     parser.add_argument("--launched", action="store_true", help=argparse.SUPPRESS)  # set by the launch job
     args = parser.parse_args()
@@ -597,6 +648,13 @@ def main() -> None:
         return
     if args.finish:
         finish(config, command)
+        return
+    if args.clean:
+        cleaned, messages = clean_batch(config, command, dry_run=args.dry_run)
+        for message in messages:
+            print(message)
+        if not cleaned:
+            raise SystemExit(1)
         return
     if not check(config, check_slurm=not args.launched):
         raise SystemExit("not submitted: fix the errors above")
@@ -623,6 +681,11 @@ def main() -> None:
         else:
             logger.info("languages: null: the dedup jobs are not submitted now. When the filter job is done, run")
             logger.info(f"    {command} --dedup-only")
+    if config["slurm"].get("avoid_low_memory_nodes", True):  # nodes busy with other users' jobs, see preflight
+        low = [node for node, _, _ in low_memory_nodes(config)]
+        if low:
+            config["slurm"]["avoid_nodes"] = [*(config["slurm"].get("avoid_nodes") or []), *low]
+            logger.info(f"not running on {len(low)} nodes with too little free memory: {','.join(low)}")
     manifest = write_manifest(config, args.config, "dedup" if dedup_languages is not None else "filter")
     logger.info(f"manifest: {manifest}")
     executors = build_executors(config, dedup_languages, args.config)
