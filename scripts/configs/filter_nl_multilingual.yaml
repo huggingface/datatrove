@@ -7,22 +7,22 @@
 
 input:
   # ROOT of the data: the files of a source are read from <root>/raw/<source>/
-  root: /projects/data/home_backup2/sandipan/Data_Processing/input
+  root: /projects/data/home_backup2/sandipan/Data_Processing/input_warc_1tb
   # name of the data source (letters, digits, '.', '_', '-'), e.g. cc. It is in every folder of the batch and in
   # metadata["source"] of every page
-  source: indic22
+  source: cc
   # web: WARC files, the html goes through the URL filter and Trafilatura (html -> text)
   # non_web: jsonl or parquet files that already hold plain text (books, wikipedia, ...): no URL filter, no Trafilatura
   type: web
   # which files to read inside <root>/raw/<source>/. Default: **/*.warc* (web), **/*.jsonl* or **/*.parquet (non_web)
-  glob: "**/*.warc.gz"
+  glob: "*.warc.gz"
   # non_web only: file format (jsonl | parquet) and the names of the text and id fields
   # format: jsonl
   # text_key: text
   # id_key: id
-  # read another folder instead of <root>/raw/<source>/ (optional). Here: the indic22 test WARCs, which are not
-  # in a raw/ folder
-  path: /projects/data/home_backup2/sandipan/Data_Processing/input/indic22
+  # read another folder instead of <root>/raw/<source>/ (optional). Here: the 1 TB test, 1,000 Common Crawl WARC
+  # files of CC-MAIN-2024-51 (the list: warc_1tb_run/paths_1000.txt)
+  path: /projects/data/home_backup2/sandipan/Data_Processing/input_warc_1tb/cc
   # how many pages each task reads at most. -1 = read everything.
   # use a small number (e.g. 2000) for a quick test run
   limit: -1
@@ -40,24 +40,30 @@ input:
 #   logs/<SOURCE>/<run_name>/       Slurm logs and stats of every job, manifest.json (what was run, with which code,
 #                                   versions and input files), report.md (written by the finish job and --report)
 #   history.jsonl                   one line per batch
-output: /projects/data/home_backup2/sandipan/Data_Processing/output_intemediate/soket_datatrove
+output: /projects/data/home_backup2/sandipan/Data_Processing/output_warc_1tb
 
 # name of this batch of data: a new name for every new batch (e.g. the date). All its files, logs and Slurm
 # jobs carry it, so batches never overwrite or skip each other. Re-running with the SAME name resumes that batch.
-run_name: batch_2026-12-16
+run_name: tb_b1
 
 # which languages to keep, as <language>_<script> codes, e.g. [hin_Deva, tel_Telu, eng_Latn].
 # null = every language that has a config (plus english). Others go to removed/not_selected/<language>/
 # (with null, the dedup jobs are submitted by a launch job after the filter job, see dedup.launcher)
-# Below: english and the 22 scheduled languages of India (Manipuri in both its scripts)
+# Below: english, the 22 scheduled languages of India (Manipuri in both its scripts) and 14 other languages
 languages: [eng_Latn, asm_Beng, ben_Beng, brx_Deva, doi_Deva, guj_Gujr, hin_Deva, kan_Knda, kas_Arab, gom_Deva,
   mai_Deva, mal_Mlym, mni_Beng, mni_Mtei, mar_Deva, npi_Deva, ory_Orya, pan_Guru, san_Deva, sat_Olck, snd_Arab,
   tam_Taml, tel_Telu, urd_Arab,
-  # the same 22 languages in their other scripts (every one GlotLID and FineWeb-2 have): romanized text, Konkani
-  # in Latin script, Kashmiri and Sindhi in Devanagari, Punjabi in Shahmukhi (pnb_Arab). Each gets its own folder
-  asm_Latn, ben_Latn, brx_Latn, gom_Latn, guj_Latn, hin_Latn, kan_Latn, kas_Deva, kas_Latn, mal_Latn, mar_Latn,
-  mni_Latn, npi_Latn, ory_Latn, pan_Latn, pnb_Arab, san_Latn, sat_Latn, snd_Deva, snd_Latn, tam_Latn, tel_Latn,
-  urd_Latn]
+  # not the 22 languages in their other scripts (romanized text like hin_Latn, kas_Deva, snd_Deva, pnb_Arab...):
+  # their FineWeb-2 values are not checked on Indian pages yet. They go to removed/not_selected/. To keep them, add
+  # asm_Latn, ben_Latn, brx_Latn, gom_Latn, guj_Latn, hin_Latn, kan_Latn, kas_Deva, kas_Latn, mal_Latn, mar_Latn,
+  # mni_Latn, npi_Latn, ory_Latn, pan_Latn, pnb_Arab, san_Latn, sat_Latn, snd_Deva, snd_Latn, tam_Latn, tel_Latn,
+  # urd_Latn
+  # other languages of the region and the world: Dzongkha, Burmese, Sinhala, Persian (GlotLID has no separate Dari
+  # label: fas_Arab is Dari and Iranian Persian), Kazakh, Uzbek (Latin and Cyrillic), Thai, Indonesian, French,
+  # Chinese, Swahili, Portuguese, Vietnamese, Balochi (bcc_Arab: FineWeb-2 has no config, ours is copied from Persian
+  # and not measured yet, see fineweb2_languages/bcc_Arab.yml)
+  dzo_Tibt, mya_Mymr, sin_Sinh, fas_Arab, kaz_Cyrl, uzn_Latn, uzn_Cyrl, tha_Thai, ind_Latn, fra_Latn, cmn_Hani,
+  swh_Latn, por_Latn, vie_Latn, bcc_Arab]
 
 # GlotLID labels that count as another language. GlotLID often labels Hindi as a close Hindi-belt language
 # (Angika, Bhojpuri, Magahi, Awadhi, Chhattisgarhi): these pages are treated as Hindi (its filters, its folder,
@@ -134,11 +140,11 @@ dedup:
   # tasks of the dedup jobs that read the pages (url_1, exact_1, minhash_1, minhash_4) of each language. Not set =
   # slurm.tasks (one per input file). With many input files set it lower, e.g. {default: 10, eng_Latn: 200}:
   # every language gets 4 such jobs, so 1000 tasks each would be ~100k mostly empty Slurm tasks
-  # tasks: {default: 10, eng_Latn: 200}
+  tasks: {default: 10, eng_Latn: 200, cmn_Hani: 30, fra_Latn: 30, por_Latn: 20}
   # tasks of the url_2 and exact_2 jobs (each takes a range of hashes). 1 is fine up to a few hundred GB of text
-  exact_finder_tasks: 1
+  exact_finder_tasks: 4
   # MinHash job 2 (buckets) runs 14 buckets x this many tasks. For a whole crawl use e.g. 10
-  tasks_per_bucket: 1
+  tasks_per_bucket: 2
   bucket_cpus_per_task: 3
   # MinHash job 3 (clusters) is one task per language that holds all its duplicate pairs in memory.
   # small test: 4 CPUs x 4 GB; for a whole crawl use e.g. 8 x 25
@@ -148,20 +154,20 @@ dedup:
 
 slurm:
   # name of the job in squeue
-  job_name: nl_filter_multilingual
+  job_name: eka_1tb
   # how many pieces the work is split into. Each task reads its share of the WARC files,
   # so use at most the number of WARC files. Keep the same number if you run it again:
   # finished tasks are skipped and only the missing ones run
-  tasks: 3
+  tasks: 1000
   # how many tasks may run at the same time. -1 = no limit (as many as Slurm allows)
   workers: -1
   # Slurm partition to run on
   partition: defq
   # time limit for each task (hours:minutes:seconds)
-  time: "02:00:00"
+  time: "06:00:00"
   # CPUs and memory (GB per CPU) for each task. GlotLID and the tokenizers of many languages need more memory
-  cpus_per_task: 2
-  mem_per_cpu_gb: 8
+  cpus_per_task: 4
+  mem_per_cpu_gb: 2
   # extra sbatch options for every job, e.g. {nodelist: "soketlab-slurm[042,081]"}. {} = none
   sbatch_args: {}
   # nodes never to run on (added to sbatch_args exclude). These were ~100x slower for us: other users' jobs
@@ -174,7 +180,7 @@ slurm:
   # a thread per CPU of the node and the tasks of a node slow each other down
   threads_per_task: 1
   # python environment with datatrove installed; every task activates it before it starts
-  venv_path: /projects/data/home_backup2/sandipan/Data_Processing/soket_datatrove/.venv/bin/activate
+  venv_path: /projects/data/home_backup2/sandipan/Data_Processing/soket_datatrove_dev/.venv/bin/activate
 
 # dropped pages (removed/<SOURCE>/<run>/...): gzip, or null for plain jsonl. Read gzip ones with zcat
 removed_compression: gzip

@@ -134,6 +134,9 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
         self.config["input"]["source"] = "cc"
         self.config["language_configs"] = os.path.abspath(CONFIGS)
         self.config["language_overrides"] = os.path.abspath(OVERRIDES)
+        # the tests do not depend on the settings of the run in the yaml
+        self.config["slurm"]["job_name"] = "nl_filter_multilingual"
+        self.config["dedup"].pop("tasks", None)
 
     def test_pipeline(self):
         executor = self.script.build_executor(self.config)
