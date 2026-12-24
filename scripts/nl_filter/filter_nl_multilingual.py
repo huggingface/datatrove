@@ -328,9 +328,11 @@ def build_executor(config: dict, depends: SlurmPipelineExecutor | None = None) -
                 languages=config["languages"],
                 # e.g. anp_Deva -> hin_Deva: GlotLID often labels Hindi as a close Hindi-belt language
                 language_aliases=config.get("language_aliases"),
-                # tuned values (e.g. Indic) laid over the FineWeb-2 ones, the adult filter and the script check
+                # tuned values (e.g. Indic) laid over the FineWeb-2 ones, the adult and gambling filters and the
+                # script check
                 override_folder=config.get("language_overrides"),
                 adult_filter=config.get("adult_filter", False),
+                gambling_filter=config.get("gambling_filter", False),
                 min_script_share=config.get("min_script_share"),
                 exclusion_writer=removed_writer(
                     config,

@@ -87,6 +87,12 @@ language_overrides: indic_overrides
 # The URL blocklist misses many new adult sites. Dropped pages: removed/<SOURCE>/<run>/adult/<language>/
 adult_filter: true
 
+# drop gambling spam (online casino, slot, lottery and betting pages: 3+ such terms) before the quality filters.
+# They read as fluent text, so the quality filters keep them: 27% of the kept Thai pages, 18% Indonesian, 7%
+# Vietnamese, about 1% English. Term lists for eng, ind, vie, fra, por, tha, cmn, fas, hin (other languages: off),
+# see src/datatrove/pipeline/filters/gambling_filter.py. Dropped pages: removed/<SOURCE>/<run>/gambling/<language>/
+gambling_filter: true
+
 # drop pages where less than this share of the letters is in the script of their language (e.g. "hin_Deva" pages
 # that are mostly English or Chinese): removed/.../wrong_script/. null = off
 min_script_share: 0.5

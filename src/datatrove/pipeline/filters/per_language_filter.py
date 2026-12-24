@@ -8,6 +8,7 @@ from datatrove.pipeline.filters.adult_filter import AdultContentFilter
 from datatrove.pipeline.filters.base_filter import BaseFilter, get_filter_result
 from datatrove.pipeline.filters.c4_filters import C4QualityFilter
 from datatrove.pipeline.filters.fineweb_quality_filter import FineWebQualityFilter
+from datatrove.pipeline.filters.gambling_filter import GamblingSpamFilter, gambling_pattern
 from datatrove.pipeline.filters.gopher_quality_filter import GopherQualityFilter
 from datatrove.pipeline.filters.gopher_repetition_filter import GopherRepetitionFilter
 from datatrove.pipeline.filters.lambda_filter import LambdaFilter
@@ -96,6 +97,8 @@ class PerLanguageFilter(BaseFilter):
             over the config_folder ones (e.g. tuned Indic thresholds). Can also set alpha_ignore_punctuation and
             min_stop_words
         adult_filter: first drop adult pages (AdultContentFilter), reason "adult", in every language
+        gambling_filter: then drop gambling spam pages (GamblingSpamFilter: 3+ casino, slot, lottery or betting
+            terms), reason "gambling", in the languages that have a term list
         min_script_share: drop pages where less than this share of the letters is in the script of their language
             label (e.g. a "hin_Deva" page that is mostly Latin or Chinese), reason "wrong_script". None = off.
             Only for scripts known to datatrove.utils.scripts
@@ -111,6 +114,7 @@ class PerLanguageFilter(BaseFilter):
         language_aliases: dict[str, str] | None = None,
         override_folder: str | None = None,
         adult_filter: bool = False,
+        gambling_filter: bool = False,
         min_script_share: float | None = None,
     ):
         super().__init__(exclusion_writer)
@@ -118,6 +122,7 @@ class PerLanguageFilter(BaseFilter):
             raise FileNotFoundError(f"language override folder {override_folder} does not exist")
         self.override_folder = override_folder
         self.adult_filter = adult_filter
+        self.gambling_filter = gambling_filter
         self.min_script_share = min_script_share
         if not os.path.isdir(config_folder):
             raise FileNotFoundError(f"language config folder {config_folder} does not exist")
@@ -152,6 +157,8 @@ class PerLanguageFilter(BaseFilter):
                             with open(override_file) as f:
                                 config.update(yaml.safe_load(f) or {})
                         filters = fineweb2_filters(lang_script, config)
+                    if self.gambling_filter and gambling_pattern(lang_script):
+                        filters = [("gambling", GamblingSpamFilter(lang_script)), *filters]
                     if self.adult_filter:
                         filters = [("adult", AdultContentFilter()), *filters]
                     self._filters[lang_script] = filters
