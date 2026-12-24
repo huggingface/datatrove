@@ -1,0 +1,7 @@
+# Override of the FineWeb-2 values (../fineweb2_languages): only these keys change. Not an Indic language: this folder
+# holds the measured overrides of every language, see README.md.
+# Measured on 2,951 Vietnamese pages of 10 CC-MAIN-2024-51 WARCs: the alpha rule counted commas, dates and dots as
+# words without letters and dropped real news and articles (293 pages back, about 4 in 5 real content; 0 kept pages
+# lost). FineWeb-2: off. Tried on French, Chinese, Portuguese, Thai too: there about half the pages it brings back
+# are tables, spec sheets and menus, so they keep the FineWeb-2 value
+alpha_ignore_punctuation: true

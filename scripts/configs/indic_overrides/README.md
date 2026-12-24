@@ -44,6 +44,18 @@ A separate fix not in this folder: FineWebQualityFilter's line_punct rule now ig
 end with "। " and were dropped (66 Maithili, 15 Santali pages). Trafilatura output has no trailing spaces, so web
 results do not change.
 
+## Other languages
+
+The same folder holds measured overrides of non-Indic languages (the pipeline reads any `<language>_<script>.yml`).
+
+| Value | Language | FineWeb-2 → here | Why |
+|---|---|---|---|
+| `alpha_ignore_punctuation` | vie_Latn | off → on | 2,951 Vietnamese pages of 10 CC-MAIN-2024-51 WARCs: the alpha rule alone dropped 306 pages, mostly real news and government pages full of commas and dates. With it on: kept 872 → 1,165 (30% → 39%), 0 kept pages lost; about 12 of 15 pages read were real content. |
+
+Tried and **not** applied: the same switch on French (42% → 52%), Chinese (35% → 41%), Portuguese (39% → 50%), Indonesian
+(43% → 55%) and Thai (36% → 48%). About half of the pages it brings back there are product spec tables, menus,
+search pages and footers, so these keep the FineWeb-2 value.
+
 ## Not covered
 
 - **Kashmiri:** Sangraha's Kashmiri text uses a broken legacy font encoding: GlotLID labels only 2 of 297 pages as
