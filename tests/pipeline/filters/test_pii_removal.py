@@ -211,3 +211,18 @@ class TestPIIRemoval(unittest.TestCase):
         )
         self.assertEqual(remover.format(IP_TEST_INPUT), IP_TEST_OUTPUT)
         self.assertEqual(remover.format(EMAIL_TEST_INPUT), EMAIL_TEST_OUTPUT)
+
+
+class TestEmailGluedToText(unittest.TestCase):
+    def test_glued_to_a_non_ascii_letter(self):
+        # a space lost in text extraction: the letter before the address is a word character, \b found no start
+        pii = PIIFormatter(email_replacement="EMAIL")
+        self.assertEqual(pii.format("écrire àsupport@spacelights.store pour"), "écrire àEMAIL pour")
+        self.assertEqual(pii.format("ईमेलinfo@example.in पर लिखें"), "ईमेलEMAIL पर लिखें")
+        self.assertEqual(pii.format("邮箱admin@company.cn。"), "邮箱EMAIL。")
+
+    def test_unchanged_cases(self):
+        pii = PIIFormatter(email_replacement="EMAIL")
+        self.assertEqual(pii.format("mail me: a.b@example.com."), "mail me: EMAIL.")
+        self.assertEqual(pii.format("no address here @ all"), "no address here @ all")
+        self.assertEqual(pii.format("あいうえお@example.com"), "あいうえお@example.com")  # no ASCII local part

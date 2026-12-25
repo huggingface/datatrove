@@ -74,7 +74,10 @@ class PIIFormatter(BaseFormatter):
         self.remove_ips = remove_ips
 
         self.emails_replacer = PIIReplacer(
-            r"\b[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@(?:(?:[A-Za-z0-9](?:["
+            # starts after any character that cannot start an address part (as \b did after ".", "@", " ", ...). Not
+            # \b: a non-ASCII letter glued to the address ("àsupport@shop.fr", a space lost in text extraction) is a
+            # word character too, so \b found no start and the address was kept
+            r"(?<![A-Za-z0-9!#$%&'*+/=?^_`{|}~-])[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@(?:(?:[A-Za-z0-9](?:["
             r"A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?|\[(?:(?:25[0-5]|2[0-4][0-9]|["
             r"01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?|[A-Za-z0-9-]*[A-Za-z0-9]:)])",
             email_replacement,
