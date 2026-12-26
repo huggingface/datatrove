@@ -1,0 +1,5 @@
+# Override of the FineWeb-2 values (../fineweb2_languages): only these keys change. See README.md.
+# Measured on pages GlotLID labels kas_Arab from Kashmiri Wikipedia (4,097), GlotCC-V1 (176) and FineWeb-2 (264):
+# the alpha rule counted the full stop "۔" and other punctuation as words without letters and dropped real
+# Wikipedia articles. With it on: GlotCC kept 6 → 119, Wikipedia 298 → 415, 0 kept pages lost
+alpha_ignore_punctuation: true

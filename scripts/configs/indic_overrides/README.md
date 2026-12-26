@@ -52,15 +52,24 @@ The same folder holds measured overrides of non-Indic languages (the pipeline re
 |---|---|---|---|
 | `alpha_ignore_punctuation` | vie_Latn | off → on | 2,951 Vietnamese pages of 10 CC-MAIN-2024-51 WARCs: the alpha rule alone dropped 306 pages, mostly real news and government pages full of commas and dates. With it on: kept 872 → 1,165 (30% → 39%), 0 kept pages lost; about 12 of 15 pages read were real content. |
 
+| `alpha_ignore_punctuation` | kas_Arab | off → on | Kashmiri Wikipedia, GlotCC-V1, FineWeb-2: the rule dropped real articles for the "۔" full stop. GlotCC kept 6 → 119 of 176, Wikipedia 298 → 415 of 4,097, 0 kept pages lost. |
+| `alpha_ignore_punctuation` | dzo_Tibt | off → on | Bhutanese pages only (.bt / Kuensel, Wikipedia, finepdfs): the rule dropped government pages for the "།" shad. GlotCC 93 → 180 of 229, finepdfs 335 → 531 of 870, 0 lost. |
+| `alpha_ignore_punctuation` | mni_Mtei | off → on | Manipuri Wikipedia: Wikipedia 1,079 → 1,188 of 10,822, 0 lost. Most remaining drops are 1-3 line stubs. |
+| `line_punct_thr` | bcc_Arab | (Persian copy) 0.2 → 0.12 | Set in ../fineweb2_languages/bcc_Arab.yml. 352 GlotCC-V1 Balochi pages: 146 → 189 kept, real news. |
+
+Sources for the 5 low-resource languages (Wikipedia, FineWeb-2, GlotCC-V1, finepdfs): FineWeb-2 data already passed
+these filters, so only the other sources show wrong drops. Excluded: finepdfs kas_Arab (mostly Iranian Persian PDFs),
+finepdfs bcc_Arab (Persian), Tibetan sites labelled dzo_Tibt. Dogri (doi_Deva) needs no change: FineWeb-2 and GlotCC
+keep 93-99%, and the dropped finepdfs pages are mostly Punjabi lyrics and garbled PDF text.
+
 Tried and **not** applied: the same switch on French (42% → 52%), Chinese (35% → 41%), Portuguese (39% → 50%), Indonesian
 (43% → 55%) and Thai (36% → 48%). About half of the pages it brings back there are product spec tables, menus,
 search pages and footers, so these keep the FineWeb-2 value.
 
 ## Not covered
 
-- **Kashmiri:** Sangraha's Kashmiri text uses a broken legacy font encoding: GlotLID labels only 2 of 297 pages as
-  kas_Arab. The CC sample had 10 pages. The FineWeb-2 values are unchanged.
-- **Dogri:** only 54 pages in Sangraha, and 12 labelled doi_Deva (most are Hindi).
+- **Kashmiri, Dogri:** Sangraha has too few usable pages (broken Kashmiri font encoding, Dogri mostly Hindi); they
+  were measured on Wikipedia / GlotCC-V1 / FineWeb-2 / finepdfs instead (see Other languages).
 - **GlotLID labels:** romanised Konkani was labelled uzn_Latn (Uzbek) on 63 of 500 pages, and 99 of 500 Manipuri pages
   are romanised (mni_Latn). These go to other language folders; no alias was added.
 - **Junk side for the small languages:** not measured, because Sangraha is already cleaned.

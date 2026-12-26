@@ -1,0 +1,6 @@
+# Override of the FineWeb-2 values (../fineweb2_languages): only these keys change. Not an Indic language: see README.md.
+# Measured on pages GlotLID labels dzo_Tibt from Bhutanese sources only (.bt / Kuensel sites of GlotCC-V1 and
+# FineWeb-2, Dzongkha Wikipedia, finepdfs): the alpha rule counted the shad "།" and other marks as words without
+# letters and dropped real Bhutan government pages. With it on: GlotCC kept 93 → 180 of 229, finepdfs 335 → 531
+# of 870, Wikipedia 348 → 372 of 528, 0 kept pages lost
+alpha_ignore_punctuation: true

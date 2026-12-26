@@ -1,10 +1,12 @@
 # Balochi (bcc_Arab). NOT from FineWeb-2: FineWeb-2 has no config (and no data) for Balochi; GlotLID has the label.
-# The page values are copied from Persian (fas_Arab.yml: same script, related language). NOT measured on Balochi
-# pages yet: read the kept and removed samples after the first run and correct the values.
+# The page values are copied from Persian (fas_Arab.yml: same script, related language). Measured on 352 GlotCC-V1
+# pages GlotLID labels bcc_Arab (Balochi news and dictionary sites): line_punct_thr 0.2 (Persian) dropped real news
+# whose lines end without punctuation; 0.12 (FineWeb default) keeps 146 → 189. The stopword rule is right: the pages
+# it drops are Urdu, Persian and Arabic.
 dup_line_frac: 0.246
 dup_n_grams: [[5, 0.157], [6, 0.147], [7, 0.137], [8, 0.127], [9, 0.117], [10, 0.107]]
 top_n_grams: [[2, 0.189], [3, 0.164], [4, 0.143]]
-line_punct_thr: 0.2
+line_punct_thr: 0.12
 min_avg_word_length: 2
 max_avg_word_length: 9
 max_non_alpha_words_ratio: 0.812

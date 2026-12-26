@@ -1,0 +1,5 @@
+# Override of the FineWeb-2 values (../fineweb2_languages): only these keys change. See README.md.
+# Measured on pages GlotLID labels mni_Mtei from Manipuri Wikipedia (10,822), GlotCC-V1 and FineWeb-2: the alpha rule
+# counted the full stop "꯫" and other punctuation as words without letters. With it on: Wikipedia kept
+# 1,079 → 1,188, 0 kept pages lost (most other Wikipedia drops are 1-3 line stubs, correctly dropped)
+alpha_ignore_punctuation: true
