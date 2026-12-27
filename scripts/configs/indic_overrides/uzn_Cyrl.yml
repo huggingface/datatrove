@@ -1,0 +1,4 @@
+# Override of the FineWeb-2 values (../fineweb2_languages): only these keys change. See README.md.
+# Measured on 1,665 uzn_Cyrl pages of the 1 TB run: the alpha rule counted punctuation as words without letters.
+# With it on: kept 833 → 887 (+54), 0 kept pages lost. About 6 of 8 rescued samples are real (sports news, an encyclopedia).
+alpha_ignore_punctuation: true

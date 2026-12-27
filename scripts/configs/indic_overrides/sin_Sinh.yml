@@ -1,0 +1,5 @@
+# Override of the FineWeb-2 values (../fineweb2_languages): only these keys change. See README.md.
+# Measured on 2,669 sin_Sinh pages of the 1 TB run: the alpha rule counted punctuation as words without letters.
+# With it on: kept 1,156 → 1,505 (+349), 0 kept pages lost. About 13 of 20 rescued samples are real (news, cricket,
+# Wikipedia, Buddhist teachings); the rest is mostly one dictionary site (transieng) and product pages.
+alpha_ignore_punctuation: true
