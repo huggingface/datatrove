@@ -30,6 +30,36 @@ class TestAdultContentFilter(unittest.TestCase):
         for url in ("https://www.essexlive.news/a", "https://sussex.ac.uk/", "https://news.example.com/sexton-wins"):
             self.assertFalse(url_is_adult(url), url)
 
+    def test_sex_story_and_video_sites(self):
+        step = AdultContentFilter()
+        # site names of sex story and video sites, and "sex" glued to a number or video word in the host
+        for url in (
+            "https://banglachoti.live/a/",
+            "https://kambikathakal.org/b/",
+            "https://www.tamilsexstories.app/c/",
+            "https://phimsex8k.pro/d/",
+            "https://sex1996.net/video/1/",
+            "https://sexnhanh.ca/watch/x",
+        ):
+            self.assertEqual(step.filter(doc("ben_Beng", "গল্প", url=url)), (False, "adult_url"), url)
+        # any other host with "sex" needs two adult words in the text
+        self.assertTrue(step.filter(doc("eng_Latn", "Tree stump removal.", url="https://sexytrees.com/a")))
+        self.assertTrue(step.filter(doc("eng_Latn", "Sensex fell 300 points.", url="https://sensex.example.in/a")))
+        self.assertEqual(
+            step.filter(doc("eng_Latn", "porn and porn", url="https://sexgaitay.com/a")), (False, "adult_url")
+        )
+        # sex story words (Bengali, Vietnamese)
+        self.assertEqual(step.filter(doc("ben_Beng", "গুদে বাঁড়া চুদতে")), (False, "adult_words"))
+        self.assertEqual(step.filter(doc("vie_Latn", "địt lồn cặc")), (False, "adult_words"))
+
+    def test_languages_without_spaces(self):
+        step = AdultContentFilter()
+        self.assertEqual(step.filter(doc("cmn_Hani", "女优无码成人视频，做爱。")), (False, "adult_words"))
+        self.assertEqual(step.filter(doc("tha_Thai", "หนังโป๊ คลิปโป๊ เย็ด")), (False, "adult_words"))
+        # news about the porn industry uses 色情 (not a word of the list); a few hits in a long text are kept
+        self.assertTrue(step.filter(doc("cmn_Hani", "美国色情产业新闻。色情网站被关闭。")))
+        self.assertTrue(step.filter(doc("cmn_Hani", "女优" * 3 + "这是一篇很长的电影新闻。" * 1000)))
+
     def test_adult_words(self):
         step = AdultContentFilter()
         self.assertEqual(step.filter(doc("guj_Gujr", "સેક્સ વીડિયો સેક્સ સેક્સ")), (False, "adult_words"))
