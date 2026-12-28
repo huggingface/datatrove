@@ -645,6 +645,8 @@ Run 1 bookkeeping, all under `logs/<SOURCE>/<run_name>/`:
   pages kept, dropped by each reason, removed as same URL / same text / near-duplicate, and final; it also keeps
   one line per batch in `<output>/history.jsonl`.
 
+Step-by-step setup and run guide: [docs/eka_how_to_run.md](docs/eka_how_to_run.md).
+
 How the EKA pipeline drawing maps to the code:
 
 | Stage | Box | Status |
@@ -652,13 +654,13 @@ How the EKA pipeline drawing maps to the code:
 | 1 Filtering | WARC input, URL filter, Trafilatura, language filter | done |
 | 1 Filtering | type selector (web / non-web) | done (`input.type`) |
 | 1 Filtering | Gopher repetition, Gopher quality, FineWeb quality | done, FineWeb-2 thresholds per language, Indic values tuned on Common Crawl pages (`language_overrides`) |
-| 1 Filtering | adult content, wrong script (not in the drawing) | done (`adult_filter`, `min_script_share`) |
+| 1 Filtering | adult content, gambling spam, wrong script (not in the drawing) | done (`adult_filter`, `gambling_filter`, `min_script_share`) |
 | 1 Filtering | C4 quality | English only (as FineWeb-2) |
 | 2 Preprocessing | stage 1 URL dedup, stage 2 exact dedup | done, across batches (`dedup.url`, `dedup.exact`) |
 | 2 Preprocessing | stages 3-6 signatures, buckets, clusters, MinHash filter | done, across batches |
 | 2 Preprocessing | stage 6 PII formatter | done (emails, IPs, phones), after dedup |
 | 2 Preprocessing | output `doc_extractor/<SOURCE>/` | done |
-| 2 Preprocessing | stage 7 benchmark decontamination | to do |
+| 2 Preprocessing | stage 7 benchmark decontamination | done (`decontamination`), before PII |
 | 3 Classification | quality, domain | to do |
 | 4 Tokenization | tokenizer, split shards, Megatron `.idx/.bin` | done, with verify and validate |
 | 4 Tokenization | type selector, sample and shuffle, chat template, JSONL | to do |
