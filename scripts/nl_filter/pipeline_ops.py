@@ -594,18 +594,59 @@ def _parquet_rows(folder: str) -> int:
 DEDUP_REASONS = ("url_dedup", "exact_dedup", "near_dedup")  # removed/<SOURCE>/<run>/<reason>/<language>/
 # after dedup: pages with benchmark text (cut or dropped), removed/<SOURCE>/<run>/decontam/<language>/
 POST_REASONS = (*DEDUP_REASONS, "decontam")
+DROPPED_PREFIX = "dropped/"  # filter job stats: dropped/<language>/<reason> (PerLanguageFilter)
+
+
+def dedup_counts(config: dict, language: str) -> dict[str, int] | None:
+    """Pages removed by each dedup reason, with benchmark text, and written, from the stats of the last dedup job of
+    a language (minhash_4_filter: it re-applies the URL and exact dedup, then MinHash, decontamination, PII and
+    the writer). None if that job has no stats yet."""
+    steps = merged_stats(os.path.join(batch_paths(config)["logs"], "dedup", language, "minhash_4_filter"))
+    if not steps:
+        return None
+    dedup = config.get("dedup") or {}
+    exact_reasons = [
+        reason
+        for reason, on in (
+            ("url_dedup", source_type(config) == WEB and dedup.get("url", True)),
+            ("exact_dedup", dedup.get("exact", True)),
+        )
+        if on
+    ]
+    counts = {reason: 0 for reason in POST_REASONS}
+    exact_filters = [s for s in steps if "exact-deduplication" in s["name"] and "total" in s["counts"]]
+    if len(exact_filters) != len(exact_reasons):  # not the job this config builds: count the files instead
+        return None
+    for reason, step in zip(exact_reasons, exact_filters):
+        counts[reason] = int(step["counts"].get("dropped", 0))
+    for step in steps:
+        c = step["counts"]
+        if "MinHash stage 4" in step["name"]:
+            counts["near_dedup"] = int(c.get("dropped", 0))
+        elif "DECONT" in step["name"]:
+            counts["decontam"] = int(c.get("dropped", 0) + c.get("cut", 0))
+        elif "WRITER" in step["name"]:
+            counts["output"] = int(c.get("total", 0))
+    return counts if "output" in counts else None
 
 
 def language_table(config: dict, filter_steps: list[dict]) -> list[dict]:
-    """One row per language: kept by the filters, dropped by each reason, duplicates removed and final counts."""
+    """One row per language: kept by the filters, dropped by each reason, duplicates removed and final counts.
+
+    From the job stats (the "kept_<language>" and "dropped/<language>/<reason>" counters of the filter job, and the
+    last dedup job of each language). Batches run before those counters existed: the removed/ files are counted.
+    """
     paths, run = batch_paths(config), run_name(config)
     kept = {}
+    dropped: dict[str, dict[str, int]] = {}
     for step in filter_steps:
         for key, value in step["counts"].items():
             if key.startswith("kept_"):
                 kept[key[len("kept_") :]] = int(value)
-    dropped: dict[str, dict[str, int]] = {}
-    if os.path.isdir(paths["removed"]):
+            elif key.startswith(DROPPED_PREFIX):
+                lang, reason = key[len(DROPPED_PREFIX) :].split("/", 1)
+                dropped.setdefault(lang, {})[reason] = int(value)
+    if not dropped and os.path.isdir(paths["removed"]):
         for reason in sorted(os.listdir(paths["removed"])):
             folder = os.path.join(paths["removed"], reason)
             if reason in ("url", *POST_REASONS) or not os.path.isdir(folder):
@@ -617,6 +658,10 @@ def language_table(config: dict, filter_steps: list[dict]) -> list[dict]:
         output = os.path.join(paths["output"], lang, run)
         deduplicated = os.path.isdir(os.path.join(paths["logs"], "dedup", lang, "minhash_4_filter", "completions"))
         row = {"language": lang, "kept": kept.get(lang, 0), "dropped": dropped.get(lang, {})}
+        from_stats = dedup_counts(config, lang) if deduplicated else None
+        if from_stats is not None:
+            rows.append({**row, **from_stats})
+            continue
         # None: this language was not deduplicated (yet); 0 after dedup when nothing was removed or is left
         for reason in POST_REASONS:
             folder = os.path.join(paths["removed"], reason, lang)

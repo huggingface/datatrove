@@ -88,6 +88,9 @@ class TestPerLanguageFilter(unittest.TestCase):
         self.assertEqual(step.filter(doc("hin_Deva", score=min_score - 0.01)), (False, "language_score"))
         # a 2-word text: the first quality filter in the FineWeb-2 order (gopher_rep) drops it
         self.assertEqual(step.filter(doc("hin_Deva", text="बहुत छोटा")), (False, "gopher_rep"))
+        # counted per language and reason, for the batch report
+        for key in ("tel_Telu/not_selected", "xyz_Latn/no_config", "hin_Deva/language_score", "hin_Deva/gopher_rep"):
+            self.assertEqual(step.stats[f"dropped/{key}"].total, 1, key)
 
     def test_language_aliases(self):
         """GlotLID often labels Hindi as Angika (anp_Deva): with an alias the page is treated as Hindi."""

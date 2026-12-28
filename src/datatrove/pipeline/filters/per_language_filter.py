@@ -78,6 +78,9 @@ def fineweb2_filters(lang_script: str, config: dict) -> list:
     ]
 
 
+DROPPED_PREFIX = "dropped/"  # stats key of the pages dropped per language and reason: dropped/<language>/<reason>
+
+
 class PerLanguageFilter(BaseFilter):
     """Runs each document through the quality filters of its own language, as in FineWeb-2.
     Needs LanguageFilter(backend="glotlid") before it, which sets the "language" and "language_script" metadata.
@@ -177,14 +180,20 @@ class PerLanguageFilter(BaseFilter):
             lang_script = target
         filters = self.get_filters(lang_script)
         if isinstance(filters, str):  # this language is not processed
-            return False, filters
+            return self._drop(lang_script, filters)
         if self.min_script_share is not None:
             share = script_share(doc.text, lang_script.split("_")[-1])
             if share is not None and share < self.min_script_share:
-                return False, "wrong_script"
+                return self._drop(lang_script, "wrong_script")
         for name, language_filter in filters:
             keep, _ = get_filter_result(language_filter.filter(doc))
             if not keep:
-                return False, name  # the first filter that drops it
+                return self._drop(lang_script, name)  # the first filter that drops it
         self.stat_update(f"kept_{lang_script}")
         return True
+
+    def _drop(self, lang_script: str, reason: str) -> tuple[bool, str]:
+        """Drops the page, and counts it per language and reason (stat "dropped/<language>/<reason>"), so the
+        batch report needs no count of the removed/ files."""
+        self.stat_update(f"{DROPPED_PREFIX}{lang_script}/{reason}")
+        return False, reason

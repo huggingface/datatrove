@@ -255,6 +255,33 @@ class TestReport(OpsTestCase):
             [2, 0, 1, 3],
         )
 
+    def test_report_from_stats(self):
+        """batches with the per-language counters: the same report from the job stats alone, without removed/"""
+        self.make_batch()
+        logs, out = f"{self.tmp}/out/logs/cc/b1", f"{self.tmp}/out"
+        counts = {"total": 8, "forwarded": 3, "dropped": 5, "kept_hin_Deva": 3}
+        counts.update({"dropped/hin_Deva/gopher_qual": 2, "dropped/tam_Taml/gopher_rep": 3})
+        stats = [{"name": "📖 - READER: 🕷 Warc", "stats": {"documents": 10}}, {"name": "per-language", "stats": counts}]
+        with open(f"{logs}/filter/stats/00000.json", "w") as f:
+            json.dump(stats, f)
+        exact = "🫂 - DEDUPS: 💥 exact-deduplication stage 3"
+        minhash_4 = [  # url dedup, exact dedup, MinHash, decontamination, writer: as in the minhash_4_filter job
+            {"name": "📖 - READER: 📒 Parquet", "stats": {"documents": 3}},
+            {"name": exact, "stats": {"total": 3, "forwarded": 1, "dropped": 2}},
+            {"name": exact, "stats": {"total": 1, "forwarded": 1}},
+            {"name": "🫂 - DEDUP: 🎯 MinHash stage 4", "stats": {"total": 1, "forwarded": 1, "dropped": 0}},
+            {"name": "🧼 - DECONT: 🧼 Benchmark decontamination", "stats": {"total": 1, "forwarded": 1, "cut": 1}},
+            {"name": "💽 - WRITER: 📒 Parquet", "stats": {"total": 1}},
+        ]
+        with open(f"{logs}/dedup/hin_Deva/minhash_4_filter/stats/00000.json", "w") as f:
+            json.dump(minhash_4, f)
+        shutil.rmtree(f"{out}/removed")
+        report, summary = self.ops.build_report(self.config, "cmd")
+        # kept 3 | gopher_qual 2 | gopher_rep 0 | same URL 2 | same text 0 | near 0 | benchmark 1 | final 1
+        self.assertIn("| hin_Deva | 3 | 2 | 0 | 2 | 0 | 0 | 1 | 1 |", report)
+        self.assertIn("| tam_Taml | 0 | 0 | 3 |", report)
+        self.assertEqual((summary["final"], summary["url_dedup_removed"], summary["decontam_pages"]), (1, 2, 1))
+
     def test_failed_launch_job_replaced_by_direct_submit(self):
         self.make_batch()
         launch = f"{self.tmp}/out/logs/cc/b1/launch"
