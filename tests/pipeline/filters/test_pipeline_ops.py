@@ -53,6 +53,17 @@ class OpsTestCase(unittest.TestCase):
 
 
 class TestPreflight(OpsTestCase):
+    def test_repo_config_paths_must_be_replaced(self):
+        with open(SCRIPT_CONFIG) as f:
+            config = yaml.safe_load(f)
+        errors, _, _ = self.ops.preflight(config, check_slurm=False)
+        self.assertEqual(len(errors), 1)
+        for key in ("input.root", "output", "slurm.venv_path", "decontamination.index"):
+            self.assertIn(key, errors[0])
+        # decontamination off: its paths are not used, so they may stay
+        config["decontamination"]["enabled"] = False
+        self.assertNotIn("decontamination.index", self.ops.preflight(config, check_slurm=False)[0][0])
+
     def test_decontamination_index(self):
         bench = f"{self.tmp}/bench"
         self.config["decontamination"].update(

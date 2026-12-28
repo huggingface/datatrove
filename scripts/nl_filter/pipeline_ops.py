@@ -250,6 +250,18 @@ def decontam_index_status(config: dict) -> tuple[str, str]:
     )
 
 
+PLACEHOLDER = "/path/to/"  # paths of the repo config that everyone must set to their own folders
+
+
+def _strings(value: object, key: str = "") -> list[tuple[str, str]]:
+    """Every string in a config, with its key path (e.g. slurm.venv_path, decontamination.benchmarks.1.path)."""
+    if isinstance(value, dict):
+        return [pair for k, v in value.items() for pair in _strings(v, f"{key}.{k}" if key else str(k))]
+    if isinstance(value, list):
+        return [pair for i, v in enumerate(value) for pair in _strings(v, f"{key}.{i}")]
+    return [(key, value)] if isinstance(value, str) else []
+
+
 def preflight(config: dict, check_slurm: bool = True) -> tuple[list[str], list[str], list[str]]:
     """Checks the config and the cluster before any job is submitted.
 
@@ -261,6 +273,15 @@ def preflight(config: dict, check_slurm: bool = True) -> tuple[list[str], list[s
         (errors, warnings, notes): submitting is refused if there is any error
     """
     errors, warnings, notes = [], [], []
+    decont_on = (config.get("decontamination") or {}).get("enabled", False)
+    placeholders = [
+        key
+        for key, value in _strings(config)
+        if PLACEHOLDER in value and (decont_on or not key.startswith("decontamination."))
+    ]
+    if placeholders:  # the example config of the repo, not edited yet
+        message = f"replace the {PLACEHOLDER}... paths with your own folders: {', '.join(placeholders)}"
+        return [message], warnings, notes
     try:
         run_name(config), source_name(config), source_type(config)
     except ValueError as e:

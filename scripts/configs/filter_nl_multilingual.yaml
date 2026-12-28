@@ -1,3 +1,5 @@
+# Example settings: copy this file and replace every /path/to/ with your own folders (the run refuses to start
+# until you do), see docs/eka_how_to_run.md.
 # Settings for scripts/nl_filter/filter_nl_multilingual.py: it reads Common Crawl WARC files, finds the language of
 # every page and runs the FineWeb-2 filters of that language (FineWeb filters for english), then removes duplicates
 # in each language (same URL, same text, near-duplicates with MinHash as in FineWeb-2) and masks PII.
@@ -7,7 +9,7 @@
 
 input:
   # ROOT of the data: the files of a source are read from <root>/raw/<source>/
-  root: /projects/data/home_backup2/sandipan/Data_Processing/input_warc_1tb
+  root: /path/to/data
   # name of the data source (letters, digits, '.', '_', '-'), e.g. cc. It is in every folder of the batch and in
   # metadata["source"] of every page
   source: cc
@@ -20,9 +22,8 @@ input:
   # format: jsonl
   # text_key: text
   # id_key: id
-  # read another folder instead of <root>/raw/<source>/ (optional). Here: the 1 TB test, 1,000 Common Crawl WARC
-  # files of CC-MAIN-2024-51 (the list: warc_1tb_run/paths_1000.txt)
-  path: /projects/data/home_backup2/sandipan/Data_Processing/input_warc_1tb/cc
+  # read another folder instead of <root>/raw/<source>/ (optional)
+  # path: /path/to/warc_folder
   # how many pages each task reads at most. -1 = read everything.
   # use a small number (e.g. 2000) for a quick test run
   limit: -1
@@ -40,11 +41,11 @@ input:
 #   logs/<SOURCE>/<run_name>/       Slurm logs and stats of every job, manifest.json (what was run, with which code,
 #                                   versions and input files), report.md (written by the finish job and --report)
 #   history.jsonl                   one line per batch
-output: /projects/data/home_backup2/sandipan/Data_Processing/output_warc_1tb
+output: /path/to/output
 
 # name of this batch of data: a new name for every new batch (e.g. the date). All its files, logs and Slurm
 # jobs carry it, so batches never overwrite or skip each other. Re-running with the SAME name resumes that batch.
-run_name: tb_b1
+run_name: batch_1
 
 # which languages to keep, as <language>_<script> codes, e.g. [hin_Deva, tel_Telu, eng_Latn].
 # null = every language that has a config (plus english). Others go to removed/not_selected/<language>/
@@ -110,7 +111,7 @@ decontamination:
   # it is missing or out of date (benchmark files added, removed or changed) a Slurm job builds it first; the
   # filter job waits for it. The old one is kept as <index>.previous. By hand / only the status:
   #   python scripts/nl_filter/build_decontam_index.py --config <this yaml> [--status]
-  index: /projects/data/home_backup2/sandipan/Data_Processing/decontam_index
+  index: /path/to/decontam_index
   # resources of that index job (about 6 minutes with 96 CPUs and 40 GB for ~1,500 benchmarks)
   build: {cpus: 32, time: "04:00:00"}
   # true: download the benchmarks of scripts/configs/decontam_benchmarks.yaml that are not there yet (on the
@@ -121,8 +122,8 @@ decontamination:
   # benchmark folders (eval splits only). name_by: file = one benchmark per file, folder = per first sub-folder
   benchmarks:
     - {path: /projects/data/teams/data_team/nemo-eval/benchmark_data/decontamination_metadata, name_by: file}
-    - {path: /projects/data/home_backup2/sandipan/Data_Processing/benchmarks_indic, name_by: folder}
-    - {path: /projects/data/home_backup2/sandipan/Data_Processing/benchmarks_extra, name_by: folder}
+    - {path: /path/to/benchmarks/benchmarks_indic, name_by: folder}
+    - {path: /path/to/benchmarks/benchmarks_extra, name_by: folder}
   # words per n-gram: a 13-word match is a copy, not chance
   ngram_size: 13
   # n-grams found more than this many times in the benchmarks (templates, boilerplate) are left out of the index
@@ -186,7 +187,7 @@ slurm:
   # a thread per CPU of the node and the tasks of a node slow each other down
   threads_per_task: 1
   # python environment with datatrove installed; every task activates it before it starts
-  venv_path: /projects/data/home_backup2/sandipan/Data_Processing/soket_datatrove_dev/.venv/bin/activate
+  venv_path: /path/to/soket_datatrove/.venv/bin/activate
 
 # dropped pages (removed/<SOURCE>/<run>/...): gzip, or null for plain jsonl. Read gzip ones with zcat
 removed_compression: gzip

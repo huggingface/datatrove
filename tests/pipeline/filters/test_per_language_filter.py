@@ -439,7 +439,7 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
         self.assertEqual(second[9].pipeline[0].index_name, "news-b1")
 
     def test_input_folder_and_source_metadata(self):
-        del self.config["input"]["path"]
+        self.config["input"].pop("path", None)
         self.config["input"]["root"] = "/data/eka"
         reader = self.script.build_executor(self.config).pipeline[0]
         self.assertEqual(reader.data_folder.path, "/data/eka/raw/cc")

@@ -60,17 +60,18 @@ Copy the config and edit the copy. Don't edit the one in the repo, because other
 cp scripts/configs/filter_nl_multilingual.yaml my_run.yaml
 ```
 
-These keys hold paths of the person who wrote the config. **Change all of them:**
+The repo config has `/path/to/...` in place of real folders. **Replace all of them**; the run refuses to start
+while one is left (decontamination paths only matter when decontamination is on):
 
 | Key | What to put |
 |---|---|
 | `input.root` | Your data root (`<root>/raw/<source>/`) |
-| `input.path` | Your WARC folder, or delete the line to use `<root>/raw/<source>/` |
+| `input.path` | Optional: uncomment it to read the WARC files from another folder than `<root>/raw/<source>/` |
 | `input.source` | A short name for the data, e.g. `cc` |
 | `output` | An empty folder for all results. Keep the same one for every later batch |
 | `run_name` | A new name for every batch, e.g. `batch_2027-01-10` |
 | `decontamination.index` | Where to keep the benchmark index, e.g. `<output>/../decontam_index` |
-| `decontamination.benchmarks` | Your benchmark folders (see [step 5](#5-benchmarks-for-decontamination)) |
+| `decontamination.benchmarks` | The `/path/to/benchmarks/...` entries: your benchmark folders (see [step 5](#5-benchmarks-for-decontamination)) |
 | `slurm.venv_path` | `<your clone>/.venv/bin/activate` |
 | `slurm.job_name` | Anything you will recognise in `squeue` |
 
@@ -190,8 +191,9 @@ This gives one Megatron dataset per language and batch. See "Tokenizing for Mega
 
 ## 10. Known limits
 
-- **PII:** emails and IP addresses are always masked. Phone numbers are masked only in Indian formats, or when
-  written with a `+` country code. Local formats such as the Indonesian `0812 5985 1001` stay.
+- **PII:** emails and IP addresses are always masked. Phone numbers are masked in Indian formats, when written
+  with a `+` country code, and when written in groups after a trunk 0 (`0812 5985 1001`, `028 3829 1234`). A
+  local number written as one run of digits (`081259851001`) stays, and so do bank account numbers.
 - **Weak languages:** Sindhi, Balochi and Dzongkha pages are often another language (Chinese machine
   translation, Persian or Urdu, Tibetan). Read samples before you use them.
 - **Small languages:** Common Crawl has very little Bodo, Dogri, Kashmiri, Konkani, Manipuri and Santali text; the
