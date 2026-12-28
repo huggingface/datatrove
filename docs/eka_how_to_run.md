@@ -93,7 +93,7 @@ These keys usually need a look:
 | `slurm.partition` | `defq` | The partition name **without** the `*` that `sinfo` shows |
 | `slurm.sbatch_args` | `{}` | e.g. `{nodelist: "node[01-04]"}` to use only some nodes |
 | `slurm.avoid_nodes` | 4 nodes | Nodes that were slow on our cluster. Set `[]` on another cluster |
-| `slurm.cpus_per_task`, `mem_per_cpu_gb` | 4, 2 | Raise the memory if tasks fail with out-of-memory errors |
+| `slurm.cpus_per_task`, `mem_per_cpu_gb` | 1, 10 | A task uses one CPU and up to ~7.6 GB. Raise the memory if tasks fail with out-of-memory errors |
 | `dedup.tasks` | per language | Raise it for a whole crawl (e.g. `eng_Latn: 1000`) |
 | `dedup.cluster_cpus_per_task`, `cluster_mem_per_cpu_gb` | 4, 4 | For a whole crawl use 8 and 25 |
 | `languages` | 39 labels | The language list (see the comments in the config) |
@@ -152,8 +152,8 @@ everything is done.
 **If something fails,** fix the cause and run the same command again. Finished tasks are skipped, so only the
 failed ones run. Keep `run_name` and `slurm.tasks` the same.
 
-Size of a run: the 1 TB test (1,000 WARC files) ran Stage 1 as 1,000 tasks of 4 CPUs each. How long it takes
-depends on how many nodes are free.
+Size of a run: the 1 TB test (1,000 WARC files) ran Stage 1 as 1,000 tasks, about 30 minutes each on one CPU. How
+long it takes depends on how many nodes are free.
 
 ## 7. What you get
 

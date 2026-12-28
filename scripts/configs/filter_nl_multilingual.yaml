@@ -172,9 +172,11 @@ slurm:
   partition: defq
   # time limit for each task (hours:minutes:seconds)
   time: "06:00:00"
-  # CPUs and memory (GB per CPU) for each task. GlotLID and the tokenizers of many languages need more memory
-  cpus_per_task: 4
-  mem_per_cpu_gb: 2
+  # CPUs and memory (GB per CPU) for each task. A task uses one CPU (measured: 1.0 CPU busy with 4 given, and 1 CPU
+  # was as fast as 4), and up to 7.6 GB of memory (GlotLID and the word tokenizers of all languages), so 1 CPU with
+  # 10 GB. Raise the memory if tasks fail with out-of-memory errors
+  cpus_per_task: 1
+  mem_per_cpu_gb: 10
   # extra sbatch options for every job, e.g. {nodelist: "soketlab-slurm[042,081]"}. {} = none
   sbatch_args: {}
   # nodes never to run on (added to sbatch_args exclude). These were ~100x slower for us: other users' jobs
