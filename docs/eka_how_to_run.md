@@ -52,6 +52,16 @@ Either use the standard layout:
 
 or point `input.path` in the config at any folder that holds the files.
 
+To download Common Crawl WARC files yourself (on a node with internet; about 1 GB per file):
+
+```bash
+python scripts/nl_filter/download_warc.py --crawl CC-MAIN-2024-51 --out <root>/raw/cc --num 20 --dry-run   # look first
+python scripts/nl_filter/download_warc.py --crawl CC-MAIN-2024-51 --out <root>/raw/cc --num 1000 --spread --workers 8
+```
+
+`--spread` picks the files evenly over the whole crawl instead of the first ones. Files already there are skipped,
+so an interrupted download is resumed by running the same command again.
+
 ## 4. Make your own config
 
 Copy the config and edit the copy. Don't edit the one in the repo, because others use it.
