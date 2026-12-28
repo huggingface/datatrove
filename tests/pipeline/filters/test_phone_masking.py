@@ -20,6 +20,11 @@ MASKED = {
     "ফোন: ৯৮৭৬৫ ৪৩২১০": "ফোন: ০০০০০ ০০০০০",
     "தொலைபேசி 98400 12345": "தொலைபேசி 00000 00000",
     "98765 43210, 98765 43211": "00000 00000, 00000 00000",
+    # local numbers of other countries, trunk 0 and groups
+    "Telepon Kami 0812 5985 1001": "Telepon Kami 0000 0000 0000",
+    "hub 081-259-851-001": "hub 000-000-000-000",
+    "Jakarta 021 555 1234": "Jakarta 000 000 0000",
+    "Điện thoại: 028 3829 1234": "Điện thoại: 000 0000 0000",
 }
 
 UNCHANGED = [
@@ -35,6 +40,12 @@ UNCHANGED = [
     "year range 1999-2004",
     "call 5551234567",  # foreign number without + is not masked
     "+91 00000 00000",  # already masked: the country code stays
+    "open 0900-1700 0800-1200",  # opening hours: mixed separators
+    "on 01-12-2024",  # date
+    "ISBN 0-306-40615-2",
+    "code 0812 5985",  # 8 digits: too short
+    "081259851001",  # bare digits are left alone
+    "account 1010 5323 4403",  # no trunk 0
 ]
 
 
